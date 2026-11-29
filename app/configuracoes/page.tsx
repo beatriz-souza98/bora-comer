@@ -1,33 +1,27 @@
 "use client";
 
 import { useMutation, useQuery } from "convex/react";
-import { CheckCircle2, CircleDashed, FlaskConical, Loader2, RotateCcw, Save } from "lucide-react";
+import { CheckCircle2, CircleDashed, Loader2, Save } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app/app-shell";
+import { IntegrationsConnect } from "@/components/app/integrations-connect";
+import { AlertSettings } from "@/components/app/alert-settings";
+import { AutoPublishToggle } from "@/components/app/auto-publish-toggle";
 import { KnowledgeSection } from "@/components/app/knowledge-section";
 import { Section } from "@/components/app/ui-bits";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/convex/_generated/api";
+import { isFoodNiche } from "@/convex/lib/niche";
 import type { Doc } from "@/convex/_generated/dataModel";
+import { errorMessage } from "@/lib/errors";
 
 export default function ConfigPage() {
   return (
-    <AppShell title="Negócio" subtitle="O contexto que os agentes usam para entender nicho, público e tom — e as integrações conectadas.">
+    <AppShell title="Negócio" subtitle="O que os agentes sabem do seu negócio, o que está conectado e como você quer ser avisado.">
       {(business) => <Config business={business} />}
     </AppShell>
   );
@@ -36,10 +30,10 @@ export default function ConfigPage() {
 /** Conectores em linguagem de dono: o que cada um faz pelo negócio. */
 const CONNECTOR_COPY: Record<string, { label: string; what: string }> = {
   gemini: { label: "Gemini", what: "o cérebro dos agentes: lê avaliações, escreve respostas e assiste seus vídeos" },
-  firecrawl: { label: "Firecrawl", what: "pesquisa concorrentes, eventos e o que falam de você na web" },
+  firecrawl: { label: "Pesquisa na web", what: "pesquisa concorrentes, eventos e o que falam de você em páginas públicas (Firecrawl)" },
   resend: { label: "Resend", what: "manda o resumo da semana para o seu e-mail" },
   trends: { label: "Google Trends", what: "mostra o que o Brasil está buscando agora" },
-  meteo: { label: "Open-Meteo", what: "previsão do tempo da sua cidade (chuva vende delivery)" },
+  meteo: { label: "Open-Meteo", what: "previsão do tempo da sua cidade (chuva e frio mudam o movimento)" },
   youtube: { label: "YouTube", what: "vídeos em alta para inspirar seus posts" },
   shotstack: { label: "Shotstack", what: "transforma o roteiro da Nina num vídeo pronto (MP4)" },
   instagram: { label: "Instagram", what: "publica seus posts direto no perfil da casa" },
@@ -47,10 +41,21 @@ const CONNECTOR_COPY: Record<string, { label: string; what: string }> = {
   ifood: { label: "iFood", what: "traz as avaliações da sua loja no iFood e publica suas respostas" },
 };
 
+/** Blocos da página, na ordem: o índice (no topo no celular, à esquerda no computador) leva a cada um. */
+const BLOCKS = [
+  { id: "perfil", label: "Perfil" },
+  { id: "conhecimento", label: "O que os agentes sabem" },
+  { id: "integracoes", label: "Integrações" },
+  { id: "publicacao", label: "Publicação" },
+  { id: "alertas", label: "Alertas" },
+] as const;
+
 function Config({ business }: { business: Doc<"businesses"> }) {
   const update = useMutation(api.businesses.update);
-  const reset = useMutation(api.seed.resetDemo);
   const integrations = useQuery(api.integrations.status, {});
+  // Comércio que não é de comida não vê iFood, a menos que já tenha cadastrado a loja.
+  const food = isFoodNiche(business.niche);
+  const showIfood = food || Boolean(business.ctas.ifood);
   const [form, setForm] = useState({
     name: business.name,
     niche: business.niche,
@@ -62,160 +67,172 @@ function Config({ business }: { business: Doc<"businesses"> }) {
     menu: business.menuHighlights.join(", "),
     whatsapp: business.ctas.whatsapp ?? "",
   });
-  const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
-      <Section title="Perfil do negócio">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Nome">
-            <Input value={form.name} onChange={set("name")} />
-          </Field>
-          <Field label="Nicho">
-            <Input value={form.niche} onChange={set("niche")} />
-          </Field>
-          <Field label="Bairro">
-            <Input value={form.neighborhood} onChange={set("neighborhood")} />
-          </Field>
-          <Field label="WhatsApp de pedidos">
-            <Input value={form.whatsapp} onChange={set("whatsapp")} />
-          </Field>
-          <Field label="Público" wide>
-            <Textarea value={form.audience} onChange={set("audience")} rows={2} />
-          </Field>
-          <Field label="Tom de voz" wide>
-            <Textarea value={form.tone} onChange={set("tone")} rows={2} />
-          </Field>
-          <Field label="Destaques do cardápio (separados por vírgula)" wide>
-            <Input value={form.menu} onChange={set("menu")} />
-          </Field>
-          <Field label="Objetivo principal" wide>
-            <Input value={form.goal} onChange={set("goal")} />
-          </Field>
-          <Field label="E-mail do relatório semanal" wide>
-            <Input type="email" value={form.reportEmail} onChange={set("reportEmail")} placeholder="dono@exemplo.com" />
-          </Field>
-        </div>
-        <div className="mt-5 flex gap-2">
-          <Button
-            disabled={saving}
-            onClick={async () => {
-              setSaving(true);
-              try {
-                await update({
-                  businessId: business._id,
-                  patch: {
-                    name: form.name,
-                    niche: form.niche,
-                    neighborhood: form.neighborhood,
-                    audience: form.audience,
-                    tone: form.tone,
-                    goal: form.goal,
-                    reportEmail: form.reportEmail || undefined,
-                    menuHighlights: form.menu
-                      .split(",")
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                    ctas: { ...business.ctas, whatsapp: form.whatsapp || undefined },
-                  },
-                });
-                toast.success("Perfil salvo — os próximos ciclos usam esse contexto");
-              } catch (error) {
-                toast.error((error as Error).message);
-              } finally {
-                setSaving(false);
-              }
-            }}
-          >
-            {saving ? <Loader2 className="animate-spin" /> : <Save />} Salvar
-          </Button>
-        </div>
-      </Section>
-
-      <Section title="Conectores" hint="Só fontes autorizadas: APIs oficiais, OAuth do dono e páginas públicas.">
-        {integrations === undefined && (
-          <div className="space-y-3" aria-busy="true">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} className="h-9 w-full" />
-            ))}
-          </div>
-        )}
-        <ul className="space-y-3">
-          {integrations?.map((i) => {
-            const copy = CONNECTOR_COPY[i.key];
-            return (
-              <li key={i.key} className="flex gap-2.5 text-sm">
-                {i.connected ? (
-                  <CheckCircle2 className="text-basil mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                ) : (
-                  <CircleDashed className="text-muted-foreground mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-medium">{copy?.label ?? i.label}</span>
-                    {i.connected ? (
-                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-800">Conectado</span>
-                    ) : (
-                      <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] text-stone-700">Não conectado</span>
-                    )}
-                  </p>
-                  <p className="text-muted-foreground text-xs">{copy ? `${copy.label} — ${copy.what}` : i.note}</p>
-                </div>
-              </li>
-            );
-          })}
+    <div className="grid gap-6 lg:grid-cols-[190px_1fr]">
+      {/* Âncoras, não abas: o formulário do perfil guarda edições não salvas e não pode desmontar. */}
+      <nav
+        aria-label="Partes desta página"
+        className="bg-background sticky top-0 z-10 -mx-4 px-4 py-2 sm:-mx-6 sm:px-6 lg:top-6 lg:mx-0 lg:self-start lg:px-0 lg:py-0"
+      >
+        <ul className="scrollbar-thin flex gap-1.5 overflow-x-auto lg:flex-col lg:gap-0.5">
+          {BLOCKS.map((b) => (
+            <li key={b.id} className="shrink-0">
+              <a
+                href={`#${b.id}`}
+                className="hover:bg-muted focus-visible:ring-ring/50 flex min-h-11 items-center rounded-full border px-3 text-sm whitespace-nowrap focus-visible:ring-3 focus-visible:outline-none lg:min-h-9 lg:rounded-lg lg:border-0"
+              >
+                {b.label}
+              </a>
+            </li>
+          ))}
         </ul>
-      </Section>
-
-      <KnowledgeSection businessId={business._id} />
-
-      <section aria-labelledby="zona-demo" className="rounded-2xl border border-dashed border-amber-300 bg-amber-50/50 p-5 lg:col-span-2">
-        <h2 id="zona-demo" className="font-display flex items-center gap-2 text-lg">
-          <FlaskConical className="size-4 text-amber-700" aria-hidden="true" /> Zona de demonstração
-        </h2>
-        <p className="text-muted-foreground mt-1 mb-4 max-w-2xl text-sm">
-          Volta o restaurante fictício ao estado inicial: apaga avaliações, plano, tendências e posts e recria tudo do zero. As fotos e
-          vídeos da biblioteca são mantidos.
-        </p>
-        <AlertDialog>
-          <AlertDialogTrigger asChild>
-            <Button variant="outline" disabled={busy} className="bg-white">
-              {busy ? <Loader2 className="animate-spin" /> : <RotateCcw />} Recriar demo
-            </Button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Recriar a demonstração?</AlertDialogTitle>
-              <AlertDialogDescription>
-                Respostas aprovadas, posts, plano da semana e tendências serão apagados e recriados. A biblioteca de mídia fica. Não dá para
-                desfazer.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancelar</AlertDialogCancel>
-              <AlertDialogAction
-                className="bg-destructive hover:bg-destructive/90 text-white"
+      </nav>
+      <div className="min-w-0 space-y-10">
+        <Block id="perfil" title="Perfil" hint="Nome, nicho, público e tom: o contexto que todos os agentes usam.">
+          <Section title="Perfil do negócio">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Nome">
+                <Input value={form.name} onChange={set("name")} />
+              </Field>
+              <Field label="Nicho (tipo de comércio)">
+                <Input value={form.niche} onChange={set("niche")} placeholder="Ex.: padaria, pet shop, salão de beleza" />
+              </Field>
+              <Field label="Bairro">
+                <Input value={form.neighborhood} onChange={set("neighborhood")} />
+              </Field>
+              <Field label="WhatsApp de atendimento e pedidos">
+                <Input value={form.whatsapp} onChange={set("whatsapp")} />
+              </Field>
+              <Field label="Público" wide>
+                <Textarea value={form.audience} onChange={set("audience")} rows={2} />
+              </Field>
+              <Field label="Tom de voz" wide>
+                <Textarea value={form.tone} onChange={set("tone")} rows={2} />
+              </Field>
+              <Field
+                label={food ? "Destaques do cardápio (separados por vírgula)" : "Produtos ou serviços em destaque (separados por vírgula)"}
+                wide
+              >
+                <Input value={form.menu} onChange={set("menu")} />
+              </Field>
+              <Field label="Objetivo principal" wide>
+                <Input value={form.goal} onChange={set("goal")} />
+              </Field>
+              <Field label="E-mail do relatório semanal" wide>
+                <Input type="email" value={form.reportEmail} onChange={set("reportEmail")} placeholder="dono@exemplo.com" />
+              </Field>
+            </div>
+            <div className="mt-5 flex gap-2">
+              <Button
+                disabled={saving}
                 onClick={async () => {
-                  setBusy(true);
+                  setSaving(true);
                   try {
-                    await reset({});
-                    toast.success("Demo recriada (a biblioteca de mídia foi mantida)");
+                    await update({
+                      businessId: business._id,
+                      patch: {
+                        name: form.name,
+                        niche: form.niche,
+                        neighborhood: form.neighborhood,
+                        audience: form.audience,
+                        tone: form.tone,
+                        goal: form.goal,
+                        reportEmail: form.reportEmail || undefined,
+                        menuHighlights: form.menu
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                        ctas: { ...business.ctas, whatsapp: form.whatsapp || undefined },
+                      },
+                    });
+                    toast.success("Perfil salvo — os próximos ciclos usam esse contexto");
                   } catch (error) {
-                    toast.error((error as Error).message);
+                    toast.error(errorMessage(error));
                   } finally {
-                    setBusy(false);
+                    setSaving(false);
                   }
                 }}
               >
-                Sim, recriar
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      </section>
+                {saving ? <Loader2 className="animate-spin" /> : <Save />} Salvar
+              </Button>
+            </div>
+          </Section>
+        </Block>
+
+        <Block id="conhecimento" title="O que os agentes sabem" hint="Fatos, ofertas e limites que a Lia, a Nina e a Maya respeitam.">
+          <KnowledgeSection businessId={business._id} />
+        </Block>
+
+        <Block id="integracoes" title="Integrações" hint="De onde chegam as avaliações e o que já está ligado.">
+          <Section
+            title="Conectores"
+            hint="Só fontes autorizadas: integrações oficiais, chaves e tokens que você mesmo cola aqui, e páginas públicas."
+          >
+            {integrations === undefined && (
+              <div className="space-y-3" aria-busy="true">
+                {Array.from({ length: 6 }, (_, i) => (
+                  <Skeleton key={i} className="h-9 w-full" />
+                ))}
+              </div>
+            )}
+            <ul className="space-y-3">
+              {integrations
+                ?.filter((i) => i.key !== "ifood" || showIfood || i.connected)
+                .map((i) => {
+                  const copy = CONNECTOR_COPY[i.key];
+                  return (
+                    <li key={i.key} className="flex gap-2.5 text-sm">
+                      {i.connected ? (
+                        <CheckCircle2 className="text-basil mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <CircleDashed className="text-muted-foreground mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="font-medium">{copy?.label ?? i.label}</span>
+                          {i.connected ? (
+                            <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-800">Conectado</span>
+                          ) : (
+                            <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] text-stone-700">Não conectado</span>
+                          )}
+                        </p>
+                        <p className="text-muted-foreground text-xs">{copy ? copy.what : i.note}</p>
+                      </div>
+                    </li>
+                  );
+                })}
+            </ul>
+          </Section>
+
+          <IntegrationsConnect businessId={business._id} showIfood={showIfood} />
+        </Block>
+
+        <Block id="publicacao" title="Publicação" hint="Se o post aprovado sai sozinho no Instagram.">
+          <AutoPublishToggle businessId={business._id} />
+        </Block>
+
+        <Block id="alertas" title="Alertas e notificações" hint="Quando avisar você e de quanto em quanto tempo buscar avaliações novas.">
+          <AlertSettings business={business} />
+        </Block>
+      </div>
     </div>
+  );
+}
+
+function Block({ id, title, hint, children }: { id: string; title: string; hint: string; children: React.ReactNode }) {
+  return (
+    <section id={id} aria-labelledby={`${id}-titulo`} className="scroll-mt-20 space-y-4 lg:scroll-mt-6">
+      <div>
+        <h2 id={`${id}-titulo`} className="font-display text-2xl tracking-tight">
+          {title}
+        </h2>
+        <p className="text-muted-foreground text-sm">{hint}</p>
+      </div>
+      {children}
+    </section>
   );
 }
 

@@ -33,20 +33,18 @@ export function Stat({
   value,
   hint,
   tone,
-  accent,
 }: {
   label: string;
   value: ReactNode;
   hint?: ReactNode;
   tone?: "good" | "bad" | "neutral";
-  accent?: "coral" | "sun" | "mint" | "purple" | "rose";
 }) {
   return (
-    <div className="stat-card rounded-2xl p-4 pt-5 sm:p-5 sm:pt-6" data-accent={accent ?? "coral"}>
-      <p className="text-muted-foreground text-[13px] font-medium leading-snug">{label}</p>
-      <p className="font-display mt-2 text-3xl font-semibold tracking-tight sm:text-[34px]">{value}</p>
+    <div className="surface-card bg-card rounded-2xl border p-4">
+      <p className="text-muted-foreground text-xs">{label}</p>
+      <p className="font-display mt-1 text-3xl tracking-tight">{value}</p>
       {hint && (
-        <p className={cn("mt-2 text-[12px] leading-relaxed", tone === "good" ? "text-basil" : tone === "bad" ? "text-destructive" : "text-muted-foreground")}>
+        <p className={cn("mt-1 text-xs", tone === "good" ? "text-basil" : tone === "bad" ? "text-destructive" : "text-muted-foreground")}>
           {hint}
         </p>
       )}
@@ -75,20 +73,32 @@ const KIND_LABEL: Record<string, string> = {
 
 export function KindBadge({ kind }: { kind: string }) {
   return (
-    <span className={cn("inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold", KIND_STYLE[kind])}>
+    <span className={cn("inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold", KIND_STYLE[kind])}>
       {KIND_LABEL[kind] ?? kind}
     </span>
   );
 }
 
-export function ScoreBar({ value, label }: { value: number; label: string }) {
+export function ScoreBar({ value, label, hint }: { value: number; label: string; hint?: string }) {
   return (
-    <div className="flex items-center gap-2 text-[11px]">
-      <span className="text-muted-foreground w-20 shrink-0">{label}</span>
+    <div className="flex items-center gap-2 text-[11px]" title={hint ? `${label}: ${hint}` : undefined}>
+      <span className="text-muted-foreground w-20 shrink-0">
+        {label}
+        {hint && <span className="sr-only">: {hint}</span>}
+      </span>
       <span className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
         <span className="bg-ember block h-full rounded-full" style={{ width: `${Math.round(value * 100)}%` }} />
       </span>
       <span className="w-7 text-right tabular-nums">{Math.round(value * 100)}</span>
     </div>
+  );
+}
+
+/** Selo "baseado no diário de hoje" (o agente usou o que o dono anotou hoje). */
+export function DiaryBadge() {
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-900">
+      <span aria-hidden="true">📓</span> Baseado no diário de hoje
+    </span>
   );
 }

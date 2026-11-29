@@ -6,19 +6,34 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { AgentAvatar } from "@/components/app/agent-office";
 import { AppShell } from "@/components/app/app-shell";
+import { CardSkeleton } from "@/components/app/page-skeleton";
+import { LocalSeoCard } from "@/components/app/reputation-card";
 import { Section } from "@/components/app/ui-bits";
 import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
+import { useBusiness } from "@/hooks/use-business";
 import type { Doc } from "@/convex/_generated/dataModel";
+import { isExampleRun } from "@/convex/lib/demoExamples";
 import { formatDateTime, type AgentKey } from "@/lib/agents";
 import { cn } from "@/lib/utils";
+import { isFoodNiche } from "@/convex/lib/niche";
+import { errorMessage } from "@/lib/errors";
 
-const INTENT_LABEL: Record<string, string> = {
-  descoberta: "“Onde comer… no bairro?”",
-  prato: "“Onde comer o melhor [prato]?”",
-  atributo: "“Com delivery bom…”",
-  marca: "A IA sabe quem você é?",
-};
+// Rótulos das intenções conforme o nicho (as perguntas da Vera também mudam: lib/visibility.buildPrompts).
+const intentLabel = (food: boolean): Record<string, string> =>
+  food
+    ? {
+        descoberta: "“Onde comer… no bairro?”",
+        prato: "“Onde comer o melhor [prato]?”",
+        atributo: "“Com delivery bom…”",
+        marca: "A IA sabe quem você é?",
+      }
+    : {
+        descoberta: "“Onde encontrar… no bairro?”",
+        prato: "“Onde encontrar o melhor [produto/serviço]?”",
+        atributo: "“Com bom atendimento e preço justo…”",
+        marca: "A IA sabe quem você é?",
+      };
 const OWNER: Record<string, { label: string; agent?: AgentKey }> = {
   dono: { label: "Você" },
   lia: { label: "Lia", agent: "lia" },
@@ -31,52 +46,67 @@ const pct = (n: number) => `${Math.round(n * 100)}%`;
 export default function VisibilidadePage() {
   return (
     <AppShell
-      title="Visibilidade em IA"
-      subtitle="Quando alguém pergunta ao Gemini “onde comer no bairro”, o seu negócio aparece? A Vera pergunta como um cliente faria, várias vezes, e mostra quem a IA recomenda no seu lugar e por quê — sem precisar mexer no seu site."
+      title="Visibilidade nas IAs"
+      subtitle="Quando alguém pede indicação ao Gemini no seu bairro, você aparece? A Vera pergunta como um cliente faria."
       actions={<MeasureButton />}
     >
-      {(business) => <Visibility business={business} />}
+      {(business) => (
+        <div className="space-y-10">
+          <Visibility business={business} />
+          {/* Ser encontrado também é o Google: o checklist do perfil saiu da Reputação e mora aqui. */}
+          <section aria-labelledby="seo-local-titulo" className="space-y-4">
+            <div>
+              <h2 id="seo-local-titulo" className="font-display text-2xl tracking-tight">
+                Google / SEO local
+              </h2>
+              <p className="text-muted-foreground text-sm">O que falta no seu perfil do Google para aparecer quando procuram por perto.</p>
+            </div>
+            <LocalSeoCard businessId={business._id} title="Perfil no Google" className="max-w-3xl" />
+          </section>
+        </div>
+      )}
     </AppShell>
   );
 }
 
-function MeasureButton() {
-  const business = useQuery(api.businesses.bySlug, {});
+/** CTA principal desta página (no cabeçalho e no corpo): uma medição nova da Vera. */
+function MeasureButton({ className }: { className?: string }) {
+  const business = useBusiness();
   const start = useMutation(api.vera.start);
   const [busy, setBusy] = useState(false);
+  const runs = useQuery(api.vera.latest, business ? { businessId: business._id } : "skip");
+  // Com uma medição em andamento, outra só gastaria orçamento: o botão espera a atual terminar.
+  const running = Boolean(runs?.some((r) => r.status === "rodando"));
   if (!business) return null;
   return (
     <Button
-      variant="outline"
-      disabled={busy}
+      className={cn("bg-ember hover:bg-ember/90 max-md:min-h-11 text-white", className)}
+      disabled={busy || running}
+      aria-busy={busy || running}
+      title={running ? "A Vera ainda está medindo — espere terminar" : undefined}
       onClick={async () => {
         setBusy(true);
         try {
           await start({ businessId: business._id });
           toast.success("A Vera começou a perguntar às IAs");
         } catch (error) {
-          toast.error((error as { data?: string }).data ?? (error as Error).message);
+          toast.error(errorMessage(error));
         } finally {
           setBusy(false);
         }
       }}
     >
-      {busy ? <Loader2 className="animate-spin" /> : <Radar />} Medir agora
+      {busy || running ? <Loader2 className="animate-spin" /> : <Radar />} {running ? "Medindo…" : "Medir agora"}
     </Button>
   );
 }
 
 function Visibility({ business }: { business: Doc<"businesses"> }) {
   const runs = useQuery(api.vera.latest, { businessId: business._id });
-  if (runs === undefined) return <div className="bg-muted h-64 animate-pulse rounded-2xl" />;
+  if (runs === undefined) return <CardSkeleton lines={5} label="Carregando visibilidade" />;
   const current = runs[0];
   const lastDone = runs.find((r) => r.status === "pronto");
-  if (!current)
-    return (
-      <Section title="Ainda não medimos" hint="Leva ~1–2 minutos e usa a busca do Google via Gemini.">
-        <Method />
-      </Section>
-    );
+  if (!current) return <EmptyVisibility business={business} />;
 
   return (
     <div className="space-y-6">
@@ -104,12 +134,13 @@ function Visibility({ business }: { business: Doc<"businesses"> }) {
           </div>
         </div>
       )}
-      {lastDone ? <Results run={lastDone} business={business} /> : current.status !== "rodando" && <Method />}
+      {lastDone ? <Results run={lastDone} business={business} /> : current.status !== "rodando" && <EmptyVisibility business={business} />}
     </div>
   );
 }
 
 function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<"businesses"> }) {
+  const food = isFoodNiche(business.niche);
   const addToPlan = useMutation(api.vera.addToPlan);
   const score = run.score ?? 0;
   const tone = score >= 60 ? "text-basil" : score >= 25 ? "text-amber-600" : "text-destructive";
@@ -122,14 +153,28 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
   const leader = sov.find((s) => !s.own);
   const legacyRun = run.brandRecognition === undefined; // medições antigas incluíam a pergunta de marca no score
 
+  const example = isExampleRun(run);
+
   return (
     <>
+      {example && (
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-dashed border-amber-300 bg-amber-50/60 p-4 text-sm">
+          <p className="min-w-0 flex-1">
+            <b>Medição de exemplo.</b> Os números e os concorrentes abaixo são fictícios, para mostrar como a Vera apresenta o resultado. Um
+            negócio que a IA não conhece aparece em 0% das respostas — é o esperado aqui. Clique em <b>Medir agora</b> para uma medição real
+            (~1–2 min).
+          </p>
+          <MeasureButton />
+        </div>
+      )}
       <p className="bg-card rounded-2xl border p-4 text-[15px] leading-relaxed">
-        Quando alguém pergunta a uma IA onde comer {business.niche} na região, <b>{business.name}</b> apareceu em{" "}
+        Quando alguém pergunta a uma IA {food ? "onde comer" : "onde encontrar"} {business.niche} na região, <b>{business.name}</b> apareceu
+        em{" "}
         <b>
           {cited} de {answers}
         </b>{" "}
-        respostas.
+        respostas{" "}
+        <span className="text-muted-foreground text-sm">({example ? "exemplo" : `última medição, ${formatDateTime(run.createdAt)}`})</span>.
         {leader && (
           <>
             {" "}
@@ -149,7 +194,7 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
             Citado em <b className="text-foreground">{pct(run.mentionRate ?? 0)}</b> das respostas de descoberta
             {run.interval && (
               <span className="block text-xs">
-                faixa provável {pct(run.interval.low)}–{pct(run.interval.high)} ({run.prompts.length * run.samplesPerPrompt} respostas)
+                faixa provável {pct(run.interval.low)}–{pct(run.interval.high)} (nas mesmas {answers} respostas)
               </span>
             )}
           </p>
@@ -161,13 +206,16 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
           )}
           <details className="text-muted-foreground mt-3 text-[11px]">
             <summary className="cursor-pointer">Detalhes da medição</summary>
-            {run.engine} · {formatDateTime(run.createdAt)}. Estimativa feita por API — o app que o cliente usa pode variar.
+            {example ? "Medição de exemplo (dados fictícios)" : `${run.engine} · ${formatDateTime(run.createdAt)}`}. {answers} respostas de
+            descoberta
+            {typeof run.brandRecognition === "number" ? " + as perguntas pelo nome (contadas à parte)" : ""}. Estimativa feita por API — o
+            app que o cliente usa pode variar.
           </details>
         </section>
 
         <Section
           title="Quem a IA recomenda no seu lugar"
-          hint="Participação nas respostas de descoberta, prato e atributo (share of voice)"
+          hint={`Quantas das ${answers} respostas citaram cada lugar (perguntas de bairro, ${food ? "prato e delivery" : "destaques e atendimento"})`}
         >
           {sov.length === 0 ? (
             <p className="text-muted-foreground text-sm">Nenhum estabelecimento identificado nas respostas.</p>
@@ -175,7 +223,7 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
             <ul className="space-y-2">
               {sov.map((s) => (
                 <li key={s.name} className="flex items-center gap-3 text-sm">
-                  <span className={cn("w-48 shrink-0 truncate", s.own && "text-ember font-semibold")}>{s.name}</span>
+                  <span className={cn("w-32 shrink-0 break-words sm:w-48", s.own && "text-ember font-semibold")}>{s.name}</span>
                   <span className="bg-muted h-2.5 flex-1 overflow-hidden rounded-full">
                     <span
                       className={cn("block h-full rounded-full transition-[width] duration-700", s.own ? "bg-ember" : "bg-stone-400")}
@@ -198,7 +246,7 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
             {(run.byIntent ?? []).map((i) => (
               <li key={i.intent}>
                 <div className="mb-1 flex justify-between text-sm">
-                  <span>{INTENT_LABEL[i.intent] ?? i.intent}</span>
+                  <span>{intentLabel(food)[i.intent] ?? i.intent}</span>
                   <span className="tabular-nums">{pct(i.rate)}</span>
                 </div>
                 <span className="bg-muted block h-2 overflow-hidden rounded-full">
@@ -208,7 +256,10 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
             ))}
           </ul>
         </Section>
-        <Section title="De onde a IA tira as respostas" hint="Fontes citadas pelo Google Search no grounding — é aqui que dá para agir">
+        <Section
+          title="De onde a IA tira as respostas"
+          hint="Sites que a IA consultou na busca do Google para responder — é aqui que dá para agir"
+        >
           {(run.topDomains ?? []).length === 0 && (
             <p className="text-muted-foreground text-sm">
               {run.engine.includes("sem busca")
@@ -261,7 +312,12 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
                         <Check className="size-3" /> no plano
                       </span>
                     ) : (
-                      <Button size="xs" variant="outline" onClick={() => addToPlan({ visibilityRunId: run._id, index: i })}>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="touch-hit"
+                        onClick={() => addToPlan({ visibilityRunId: run._id, index: i })}
+                      >
                         <Plus /> Adicionar ao plano
                       </Button>
                     )}
@@ -285,7 +341,7 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
         {run.searchEntryPoint && (
           <div className="mt-4">
             <p className="text-muted-foreground mb-1 text-[11px]">
-              Sugestões de pesquisa do Google (exibidas conforme os termos do grounding):
+              Sugestões de pesquisa do Google (exibidas como o Google exige quando a IA usa a busca dele):
             </p>
             <iframe
               title="Sugestões de pesquisa do Google"
@@ -296,7 +352,7 @@ function Results({ run, business }: { run: Doc<"visibilityRuns">; business: Doc<
           </div>
         )}
       </Section>
-      <Method />
+      <Method food={food} />
     </>
   );
 }
@@ -370,15 +426,74 @@ function Gauge({ value }: { value: number }) {
   );
 }
 
-function Method() {
+/** Nunca medido: explica em 2 linhas, mostra uma prévia apagada (rotulada "exemplo") e um único CTA. */
+function EmptyVisibility({ business }: { business: Doc<"businesses"> }) {
+  const food = isFoodNiche(business.niche);
+  const preview = [
+    { name: "Concorrente A", n: 6 },
+    { name: "Concorrente B", n: 4 },
+    { name: "Concorrente C", n: 2 },
+    { name: business.name, n: 0, own: true },
+  ];
+  return (
+    <div className="space-y-4">
+      <section className="bg-card flex flex-wrap items-center gap-4 rounded-2xl border p-5">
+        <div className="min-w-0 flex-1">
+          <h2 className="font-display text-xl">Ainda não medimos</h2>
+          <p className="text-muted-foreground mt-1 max-w-xl text-sm">
+            A Vera faz ao Gemini as perguntas que um cliente faria (“{food ? "onde comer" : "onde encontrar"} {business.niche} no{" "}
+            {business.neighborhood || "bairro"}?”), repete cada uma e conta em quantas respostas o {business.name} aparece. Leva ~1–2
+            minutos.
+          </p>
+        </div>
+        <MeasureButton />
+      </section>
+      <div className="relative" aria-hidden="true">
+        <span className="bg-background text-muted-foreground absolute top-3 right-3 z-10 rounded-full border border-dashed px-2 py-0.5 text-[11px]">
+          exemplo
+        </span>
+        <div className="pointer-events-none grid gap-4 opacity-50 select-none lg:grid-cols-[320px_1fr]">
+          <section className="bg-card flex flex-col items-center justify-center rounded-2xl border p-6 text-center">
+            <Gauge value={0} />
+            <p className="font-display text-destructive mt-2 text-xl">Invisível para a IA</p>
+            <p className="text-muted-foreground mt-1 text-sm">Citado em 0% das respostas de descoberta</p>
+          </section>
+          <section className="bg-card rounded-2xl border p-5">
+            <h3 className="font-display mb-3 text-lg">Quem a IA recomenda no seu lugar</h3>
+            <ul className="space-y-2">
+              {preview.map((s) => (
+                <li key={s.name} className="flex items-center gap-3 text-sm">
+                  <span className={cn("w-32 shrink-0 truncate sm:w-48", s.own && "text-ember font-semibold")}>{s.name}</span>
+                  <span className="bg-muted h-2.5 flex-1 overflow-hidden rounded-full">
+                    <span
+                      className={cn("block h-full rounded-full", s.own ? "bg-ember" : "bg-stone-400")}
+                      style={{ width: `${(s.n / 6) * 100}%` }}
+                    />
+                  </span>
+                  <span className="text-muted-foreground w-20 text-right text-xs tabular-nums">{s.n} citações</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
+      </div>
+      <Method food={food} />
+    </div>
+  );
+}
+
+function Method({ food }: { food: boolean }) {
   return (
     <details className="bg-card text-muted-foreground rounded-2xl border p-4 text-xs">
       <summary className="text-foreground cursor-pointer text-sm font-medium">Como a Vera mede</summary>
       <ul className="mt-2 list-disc space-y-1 pl-4">
-        <li>Monta perguntas como um cliente faria: descoberta no bairro, prato, atributo (delivery) e a própria marca.</li>
+        <li>
+          Monta perguntas como um cliente faria: descoberta no bairro,{" "}
+          {food ? "prato, atributo (delivery)" : "produto ou serviço em destaque, atributo (atendimento e preço)"} e a própria marca.
+        </li>
         <li>Pergunta ao Gemini com busca do Google ativada, várias vezes por pergunta — respostas de IA mudam a cada rodada.</li>
         <li>Métrica principal: em quantas respostas você é citado (com faixa de confiança). Posição é secundária.</li>
-        <li>Lê as fontes que a IA usou (Google, listas, imprensa, iFood…) para dizer onde agir.</li>
+        <li>Lê as fontes que a IA usou (Google, listas, imprensa{food ? ", iFood" : ", guias do segmento"}…) para dizer onde agir.</li>
         <li>Sem acesso ao seu site: as ações são no Perfil da Empresa no Google, avaliações, listas locais e conteúdo.</li>
       </ul>
     </details>

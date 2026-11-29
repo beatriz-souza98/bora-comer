@@ -1,204 +1,84 @@
 "use client";
 
 import { useQuery } from "convex/react";
-import { ArrowRight, CalendarCheck, Clapperboard, Clock, MessageCircleMore, MessageSquareWarning, Sparkles } from "lucide-react";
+import { ArrowRight, CalendarCheck, ChevronDown, Clapperboard, Clock, MessageCircleMore, MessageSquareWarning, Sparkles } from "lucide-react";
 import Link from "next/link";
+import { useState } from "react";
 import { ActivityFeed } from "@/components/app/agent-office";
-import { OfficeSection } from "@/components/app/office-section";
-import { WorkSaved } from "@/components/app/work-saved";
+import { InstagramIndicator } from "@/components/app/instagram-panel";
+import { CountUp } from "@/components/app/count-up";
+import { Indicator } from "@/components/app/indicator";
+import { WhatsappClicksIndicator } from "@/components/app/whatsapp-clicks-card";
+import { UrgentAlertCard } from "@/components/app/urgent-alert";
 import { AppShell } from "@/components/app/app-shell";
-import { KindBadge, Section, Stat } from "@/components/app/ui-bits";
+import { KindBadge, Section } from "@/components/app/ui-bits";
 import { api } from "@/convex/_generated/api";
 import type { Doc } from "@/convex/_generated/dataModel";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCounters } from "@/hooks/use-counters";
 import { formatDateTime, formatDecimal, SOURCE_LABEL } from "@/lib/agents";
+import { plural, SIGNALS_BASIS } from "@/lib/counters";
+import { plainText } from "@/lib/plain-text";
 import { cn } from "@/lib/utils";
+import { isFoodNiche } from "@/convex/lib/niche";
+import { GuardBadge } from "@/components/app/guard-badge";
 
 export default function DashboardPage() {
   return (
-    <AppShell title="Painel" subtitle="Tudo o que falam do seu negócio, o que está em alta e o que fazer agora — num lugar só.">
+    <AppShell title="Hoje" subtitle="Tudo o que falam do seu negócio, o que está em alta e o que fazer agora — num lugar só.">
       {(business) => <Dashboard business={business} />}
     </AppShell>
   );
 }
 
+/**
+ * Painel ("Hoje", aba Resumo): o que fazer hoje, os números que importam, o que está acontecendo (resumo, com
+ * "ver tudo") e o que os agentes acabaram de fazer. O escritório dos agentes mora em /agentes.
+ */
 function Dashboard({ business }: { business: Doc<"businesses"> }) {
-  const stats = useQuery(api.signals.stats, { businessId: business._id });
-  const insights = useQuery(api.insights.list, { businessId: business._id });
-  const trends = useQuery(api.trends.list, { businessId: business._id });
-  const competitors = useQuery(api.competitors.list, { businessId: business._id });
-  const best = competitors?.filter((c) => c.rating > 0)[0];
-  const analyzed = stats ? stats.sentiment.positivo + stats.sentiment.neutro + stats.sentiment.negativo : 0;
-  const rated = stats?.bySource.filter((s) => s.averageRating !== null) ?? [];
-  const mainRating = rated.find((s) => s.source === "ifood") ?? rated[0];
-  const otherRatings = rated.filter((s) => s !== mainRating);
-
   return (
-    <div className="space-y-6">
-      <DashboardHero businessName={business.name} />
+    <div className="space-y-8">
+      <UrgentAlertCard business={business} />
+      <DashboardWelcome businessName={business.name} />
       <TodayCards business={business} />
-
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <Stat label="Score de reputação" value={stats ? `${stats.score}` : "—"} hint="0–100: nota, sentimento e respostas" accent="coral" />
-        <Stat
-          label={mainRating ? `Sua nota no ${SOURCE_LABEL[mainRating.source] ?? mainRating.source}` : "Sua nota"}
-          value={mainRating ? formatDecimal(mainRating.averageRating!) : "—"}
-          hint={
-            <>
-              {otherRatings.map((s) => `${SOURCE_LABEL[s.source] ?? s.source} ${formatDecimal(s.averageRating!)}`).join(" · ")}
-              {stats?.averageRating != null && <span className="block">Média geral: {formatDecimal(stats.averageRating)}</span>}
-              {best && (
-                <span className={cn("block", mainRating && best.rating > mainRating.averageRating! ? "text-destructive" : "text-basil")}>
-                  {best.name} (Google): {formatDecimal(best.rating)}
-                </span>
-              )}
-            </>
-          }
-          tone="neutral"
-          accent="sun"
-        />
-        <Stat
-          label="Clientes satisfeitos"
-          value={analyzed ? `${Math.round((stats!.sentiment.positivo / analyzed) * 100)}%` : "—"}
-          hint={stats ? `${stats.sentiment.negativo} reclamações` : undefined}
-          tone="neutral"
-          accent="mint"
-        />
-        <Stat
-          label="Avaliações respondidas"
-          value={stats ? `${Math.round(stats.responseRate * 100)}%` : "—"}
-          hint={<span className="text-[11px]">restaurantes respondem em média 24% (estudo 2025)</span>}
-          tone="neutral"
-          accent="purple"
-        />
-        <Stat
-          label="Avaliações e comentários"
-          value={stats?.total ?? "—"}
-          hint={
-            stats && (
-              <>
-                {stats.total} avaliações e comentários do seu negócio
-                <span className="block">{stats.bySource.map((s) => `${SOURCE_LABEL[s.source] ?? s.source} ${s.total}`).join(" · ")}</span>
-              </>
-            )
-          }
-          accent="rose"
-        />
-      </div>
-
-      <WorkSaved businessId={business._id} />
-
-      <Section title="Escritório virtual" hint="Cada agente trabalha de verdade nos dados do negócio — a cena atualiza ao vivo.">
-        <OfficeSection businessId={business._id} />
-      </Section>
-
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Section
-          className="lg:col-span-2"
-          title="O que está pesando no seu negócio"
-          hint="Diagnóstico do Davi com evidências reais dos clientes"
-          action={
-            <Link href="/plano" className="text-ember flex items-center gap-1 text-xs font-medium">
-              Ver plano <ArrowRight className="size-3" />
-            </Link>
-          }
-        >
-          {!insights?.length ? (
-            <p className="text-muted-foreground text-sm">Rode os agentes para gerar o diagnóstico.</p>
-          ) : (
-            <ul className="divide-y">
-              {insights.slice(0, 6).map((i) => (
-                <li key={i._id} className="flex gap-3 py-3 first:pt-0 last:pb-0">
-                  <div className="w-24 shrink-0 pt-0.5">
-                    <KindBadge kind={i.kind} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium">{i.title}</p>
-                    <p className="text-muted-foreground text-sm">{i.detail}</p>
-                  </div>
-                  {i.metric && <span className="text-muted-foreground hidden shrink-0 text-xs sm:block">{i.metric}</span>}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Section>
-
-        <Section
-          title="Para surfar agora"
-          hint="Tendências com prazo"
-          action={
-            <Link href="/tendencias" className="text-ember flex items-center gap-1 text-xs font-medium">
-              Radar <ArrowRight className="size-3" />
-            </Link>
-          }
-        >
-          {!trends?.filter((t) => t.status === "ativa").length ? (
-            <p className="text-muted-foreground text-sm">O Radar ainda não rodou.</p>
-          ) : (
-            <ul className="space-y-3">
-              {trends
-                .filter((t) => t.status === "ativa")
-                .slice(0, 4)
-                .map((t) => (
-                  <li key={t._id} className="rounded-xl border p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm font-medium">{t.label}</p>
-                      <span className="text-ember text-xs font-semibold tabular-nums">{Math.round(t.score * 100)}</span>
-                    </div>
-                    <p className="text-muted-foreground mt-0.5 line-clamp-2 text-xs">{t.angle}</p>
-                    <p className="text-muted-foreground mt-1 flex items-center gap-1 text-[11px]">
-                      <Clock className="size-3" /> até {formatDateTime(t.deadline)}
-                    </p>
-                  </li>
-                ))}
-            </ul>
-          )}
-        </Section>
-      </div>
-
-      <Section title="Atividade dos agentes">
-        <ActivityFeed businessId={business._id} />
+      <Indicators business={business} />
+      <Happening business={business} />
+      <Section
+        title="Agentes agora"
+        hint="O que a equipe de IA acabou de fazer no seu negócio"
+        action={<MoreLink href="/agentes">Ver os agentes trabalhando</MoreLink>}
+      >
+        <ActivityFeed businessId={business._id} limit={5} />
       </Section>
     </div>
   );
 }
 
-function DashboardHero({ businessName }: { businessName: string }) {
+function DashboardWelcome({ businessName }: { businessName: string }) {
   return (
-    <section className="dashboard-hero rounded-[28px] text-white" aria-labelledby="boas-vindas-titulo">
-      <div className="relative z-10 grid items-center gap-8 p-6 sm:p-8 lg:grid-cols-[minmax(0,1fr)_290px] lg:gap-4 lg:px-10 lg:py-9">
+    <section className="dashboard-hero rounded-[28px] text-white" aria-labelledby="bem-vindo-titulo">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-6 p-6 sm:p-7 lg:px-9">
         <div className="max-w-2xl">
-          <span className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-3 py-1.5 text-[11px] font-bold tracking-[0.1em] uppercase backdrop-blur-sm">
+          <span className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-3 py-1.5 text-[11px] font-bold tracking-[0.08em] uppercase">
             <Sparkles className="size-3.5" aria-hidden="true" /> A voz do cliente vira estratégia
           </span>
-          <h2 id="boas-vindas-titulo" className="font-display text-[31px] leading-[1.12] font-semibold tracking-tight sm:text-[38px] xl:text-[43px]">
+          <h2 id="bem-vindo-titulo" className="font-display text-[29px] leading-tight font-semibold tracking-tight sm:text-[36px]">
             Seu negócio dá o que falar.<br />
             <span className="text-[#ffdf93]">Faça cada conversa valer.</span>
           </h2>
-          <p className="mt-4 max-w-xl text-sm leading-relaxed text-white/90 sm:text-[15px]">
-            Acompanhe o que estão dizendo sobre {businessName}, descubra oportunidades e transforme cada insight em uma boa ideia.
+          <p className="mt-3 max-w-xl text-sm leading-relaxed text-white/90">
+            Acompanhe o que dizem sobre {businessName}, entenda as oportunidades e transforme bons insights em ação.
           </p>
-          <div className="mt-6 flex flex-wrap gap-2.5">
-            <Link href="/escuta" className="inline-flex min-h-11 items-center justify-center rounded-xl bg-white px-5 py-2.5 text-sm font-bold text-[#9b254a] shadow-[0_9px_21px_-12px_#661832] transition-colors hover:bg-[#fff1df] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
-              Explorar avaliações
-            </Link>
-            <Link href="/estudio" className="inline-flex min-h-11 items-center justify-center rounded-xl border border-white/50 bg-white/10 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
-              Ir para o Estúdio
-            </Link>
-          </div>
+          <Link href="/escuta" className="mt-5 inline-flex min-h-11 items-center justify-center rounded-xl bg-white px-5 py-2.5 text-sm font-bold text-[#9b254a] shadow-[0_9px_21px_-12px_#661832] transition-colors hover:bg-[#fff1df]">
+            Explorar conversas
+          </Link>
         </div>
-        <div className="relative hidden min-h-[250px] lg:block" aria-hidden="true">
-          <div className="absolute top-1 right-0 flex w-[225px] rotate-6 items-center gap-3 rounded-2xl border border-white/60 bg-white p-4 text-[#51304e] shadow-[0_20px_40px_-20px_#802144]">
-            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#ffe7e1] text-[#e74852]"><MessageCircleMore className="size-6" /></span>
-            <span className="text-sm leading-tight font-bold">Ouvir quem importa</span>
-          </div>
-          <div className="absolute top-[93px] right-14 flex w-[220px] -rotate-6 items-center gap-3 rounded-2xl border border-white/60 bg-[#fff5cf] p-4 text-[#593442] shadow-[0_20px_40px_-20px_#802144]">
-            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#ffd375] text-[#593442]"><Sparkles className="size-6" /></span>
-            <span className="text-sm leading-tight font-bold">Encontrar boas ideias</span>
-          </div>
-          <div className="absolute right-1 bottom-1 flex w-[230px] rotate-3 items-center gap-3 rounded-2xl border border-white/60 bg-[#e3fbef] p-4 text-[#235e55] shadow-[0_20px_40px_-20px_#802144]">
-            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#adedd3] text-[#087f6c]"><Clapperboard className="size-6" /></span>
-            <span className="text-sm leading-tight font-bold">Criar o próximo sucesso</span>
+        <div className="hidden items-center justify-center lg:flex" aria-hidden="true">
+          <div className="relative grid size-45 place-items-center rounded-[34px] border border-white/30 bg-white/15 shadow-[0_20px_35px_-20px_#802144] -rotate-6">
+            <MessageCircleMore className="size-20 text-white" strokeWidth={1.5} />
+            <span className="absolute -top-3 -right-5 grid size-13 rotate-12 place-items-center rounded-2xl bg-[#ffdb85] text-[#76354a] shadow-lg">
+              <Sparkles className="size-6" />
+            </span>
           </div>
         </div>
       </div>
@@ -206,13 +86,220 @@ function DashboardHero({ businessName }: { businessName: string }) {
   );
 }
 
+function MoreLink({ href, children }: { href: string; children: React.ReactNode }) {
+  return (
+    <Link
+      href={href}
+      className="text-ember focus-visible:ring-ember/50 -my-2 flex min-h-11 shrink-0 items-center gap-1 rounded-md text-xs font-medium outline-none focus-visible:ring-2 md:min-h-8"
+    >
+      {children} <ArrowRight className="size-3" aria-hidden="true" />
+    </Link>
+  );
+}
+
+function Indicators({ business }: { business: Doc<"businesses"> }) {
+  const stats = useQuery(api.signals.stats, { businessId: business._id });
+  const competitors = useQuery(api.competitors.list, { businessId: business._id });
+  const instagram = useQuery(api.instagram.latest, { businessId: business._id });
+  const best = competitors?.filter((c) => c.rating > 0)[0];
+  const analyzed = stats ? stats.sentiment.positivo + stats.sentiment.neutro + stats.sentiment.negativo : 0;
+  const rated = stats?.bySource.filter((s) => s.averageRating !== null) ?? [];
+  // Nota principal: iFood para comida (onde o pedido acontece); nos demais, a primeira fonte com nota (Google).
+  const mainRating = rated.find((s) => s.source === (isFoodNiche(business.niche) ? "ifood" : "google")) ?? rated[0];
+  const otherRatings = rated.filter((s) => s !== mainRating);
+  const loading = stats === undefined;
+
+  return (
+    <section aria-labelledby="numeros-titulo">
+      <h2 id="numeros-titulo" className="font-display mb-3 text-xl tracking-tight">
+        Seus números
+      </h2>
+      {/* Altura mínima igual: os números chegam sem empurrar o resto da página. */}
+      <div className="stagger grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6 [&>*]:min-h-40">
+        <Indicator
+          label="Score de reputação"
+          loading={loading}
+          value={stats ? <CountUp value={stats.score} /> : "—"}
+          hint={stats && `de 0 a 100 · ${plural(stats.total, "avaliação e comentário", "avaliações e comentários")}`}
+        />
+        <Indicator
+          label={mainRating ? `Sua nota no ${SOURCE_LABEL[mainRating.source] ?? mainRating.source}` : "Sua nota"}
+          loading={loading}
+          value={mainRating ? <CountUp value={mainRating.averageRating!} format={formatDecimal} /> : "—"}
+          hint={
+            <>
+              {otherRatings.length > 0 && (
+                <span className="block">
+                  {otherRatings.map((s) => `${SOURCE_LABEL[s.source] ?? s.source} ${formatDecimal(s.averageRating!)}`).join(" · ")}
+                </span>
+              )}
+              {best && (
+                <span className={cn("block", mainRating && best.rating > mainRating.averageRating! ? "text-destructive" : "text-basil")}>
+                  {best.name}: {formatDecimal(best.rating)}
+                  {best.origin === "seed" && (
+                    <span className="text-muted-foreground ml-1 rounded-full border border-dashed px-1.5 text-[10px]">exemplo</span>
+                  )}
+                </span>
+              )}
+            </>
+          }
+        />
+        <Indicator
+          label="Clientes satisfeitos"
+          loading={loading}
+          value={analyzed ? <CountUp value={Math.round((stats!.sentiment.positivo / analyzed) * 100)} format={pct} /> : "—"}
+          hint={stats && plural(stats.sentiment.negativo, "avaliação negativa", "avaliações negativas")}
+        />
+        <Indicator
+          label="Avaliações respondidas"
+          loading={loading}
+          value={stats ? <CountUp value={Math.round(stats.responseRate * 100)} format={pct} /> : "—"}
+          hint={
+            stats && (
+              <>
+                {/* Mesma base do percentual: só avaliações com nota (o total inclui comentários). */}
+                {stats.answered} de {plural(stats.rated, "avaliação com nota", "avaliações com nota")}
+                {/* Referência de mercado só existe para restaurantes: nos demais nichos não inventamos média. */}
+                {isFoodNiche(business.niche) && <span className="block">restaurantes respondem em média 24%</span>}
+              </>
+            )
+          }
+        />
+        <WhatsappClicksIndicator business={business} />
+        {instagram?.connected ? (
+          <InstagramIndicator businessId={business._id} />
+        ) : (
+          <Indicator
+            label="Avaliações e comentários"
+            loading={loading || instagram === undefined}
+            value={stats ? <CountUp value={stats.total} /> : "—"}
+            hint={stats && stats.bySource.map((s) => `${SOURCE_LABEL[s.source] ?? s.source} ${s.total}`).join(" · ")}
+            extra={
+              <Link
+                href="/configuracoes"
+                className="text-ember focus-visible:ring-ember/50 -mx-1 flex min-h-11 items-center gap-1 rounded-md px-1 text-xs font-medium outline-none focus-visible:ring-2 md:min-h-7"
+              >
+                Conectar o Instagram <ArrowRight className="size-3" aria-hidden="true" />
+              </Link>
+            }
+          />
+        )}
+      </div>
+      <p className="text-muted-foreground mt-2 text-[11px]">Avaliações e notas: {SIGNALS_BASIS}.</p>
+    </section>
+  );
+}
+
+/** "O que está acontecendo": top 3 do diagnóstico e top 3 tendências. Nada de repetir a lista inteira. */
+function Happening({ business }: { business: Doc<"businesses"> }) {
+  const insights = useQuery(api.insights.list, { businessId: business._id });
+  const trends = useQuery(api.trends.list, { businessId: business._id });
+  const [allInsights, setAllInsights] = useState(false);
+  // As duas listas já chegam ordenadas do servidor (gravidade; ativas por score).
+  const activeTrends = trends?.filter((t) => t.status === "ativa") ?? [];
+  const shownInsights = insights ? (allInsights ? insights : insights.slice(0, 3)) : [];
+  const hiddenInsights = insights ? insights.length - 3 : 0;
+
+  return (
+    <section aria-labelledby="acontecendo-titulo">
+      <h2 id="acontecendo-titulo" className="font-display mb-3 text-xl tracking-tight">
+        O que está acontecendo
+      </h2>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Section
+          title="O que pesa no seu negócio"
+          hint="Diagnóstico do Davi, com evidência dos clientes"
+          action={<MoreLink href="/plano">Ver o plano</MoreLink>}
+        >
+          {insights === undefined ? (
+            <LinesSkeleton rows={3} />
+          ) : !insights.length ? (
+            <p className="text-muted-foreground text-sm">Ainda sem diagnóstico. Use “Atualizar análise”, no topo, para os agentes rodarem.</p>
+          ) : (
+            <>
+              <ul className="divide-y" id="diagnostico-lista">
+                {shownInsights.map((i) => (
+                  <li key={i._id} className="py-3 first:pt-0 last:pb-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <KindBadge kind={i.kind} />
+                      {i.metric && <span className="text-muted-foreground text-xs">{plainText(i.metric)}</span>}
+                    </div>
+                    <p className="mt-1 font-medium">{plainText(i.title)}</p>
+                    <p className="text-muted-foreground line-clamp-2 text-sm">{plainText(i.detail)}</p>
+                    <GuardBadge guard={i.guard} className="mt-1" />
+                  </li>
+                ))}
+              </ul>
+              {hiddenInsights > 0 && (
+                <button
+                  onClick={() => setAllInsights(!allInsights)}
+                  aria-expanded={allInsights}
+                  aria-controls="diagnostico-lista"
+                  className="text-ember focus-visible:ring-ember/50 mt-2 flex min-h-11 items-center gap-1 rounded-md text-xs font-medium outline-none focus-visible:ring-2 md:min-h-8"
+                >
+                  {allInsights ? "Mostrar só os 3 principais" : `Ver todos os ${insights.length} pontos`}
+                  <ChevronDown className={cn("size-3.5 transition-transform", allInsights && "rotate-180")} aria-hidden="true" />
+                </button>
+              )}
+            </>
+          )}
+        </Section>
+
+        <Section
+          title="Para surfar agora"
+          hint={activeTrends.length ? `${plural(activeTrends.length, "tendência ativa", "tendências ativas")}, com prazo` : "Tendências com prazo"}
+          action={<MoreLink href="/tendencias">{activeTrends.length > 3 ? `Ver todas (${activeTrends.length})` : "Ver tendências"}</MoreLink>}
+        >
+          {trends === undefined ? (
+            <LinesSkeleton rows={3} />
+          ) : !activeTrends.length ? (
+            <p className="text-muted-foreground text-sm">O Radar ainda não encontrou tendências. Use “Atualizar análise”, no topo.</p>
+          ) : (
+            <ul className="divide-y">
+              {activeTrends.slice(0, 3).map((t) => (
+                <li key={t._id} className="py-3 first:pt-0 last:pb-0">
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="font-medium">{t.label}</p>
+                    <span className="text-ember shrink-0 text-sm font-semibold tabular-nums" title="Força da tendência (0 a 100)">
+                      {Math.round(t.score * 100)}
+                    </span>
+                  </div>
+                  <p className="text-muted-foreground line-clamp-2 text-sm">{t.angle}</p>
+                  <p className="text-muted-foreground mt-1 flex items-center gap-1 text-xs">
+                    <Clock className="size-3" aria-hidden="true" /> até {formatDateTime(t.deadline)}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+      </div>
+    </section>
+  );
+}
+
+const pct = (n: number) => `${Math.round(n)}%`;
+
+function LinesSkeleton({ rows }: { rows: number }) {
+  return (
+    <div className="space-y-4" aria-hidden="true">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="space-y-2">
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-3 w-full" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function TodayCards({ business }: { business: Doc<"businesses"> }) {
   const actions = useQuery(api.actions.list, { businessId: business._id });
-  const signals = useQuery(api.signals.list, { businessId: business._id });
+  const counters = useCounters(business._id);
   const posts = useQuery(api.posts.list, { businessId: business._id });
 
   const nextAction = actions?.find((a) => a.status === "aberta");
-  const unanswered = signals?.filter((s) => s.sentiment === "negativo" && s.replyStatus !== "aprovada").length ?? 0;
+  const unanswered = counters.replies?.needsYou ?? 0;
   const waiting = posts?.filter((p) => p.status === "aprovacao") ?? [];
 
   return (
@@ -229,21 +316,19 @@ function TodayCards({ business }: { business: Doc<"businesses"> }) {
           loading={actions === undefined}
           eyebrow={nextAction ? `Faça primeiro · ${nextAction.dueLabel}` : "Plano da semana"}
           title={nextAction ? nextAction.title : "Nenhuma tarefa aberta no plano"}
-          detail={nextAction ? "Ver o plano da semana" : "Clique em “Rodar agentes” para montar o plano"}
+          detail={nextAction ? "Ver o plano da semana" : "Clique em “Atualizar análise” para montar o plano"}
         />
         <TodayCard
           n={2}
-          href="/escuta"
+          href={unanswered > 0 ? "/escuta?filtro=pendentes" : "/escuta"}
           icon={MessageSquareWarning}
-          loading={signals === undefined}
+          loading={counters.replies === undefined}
           tone={unanswered > 0 ? "alert" : "ok"}
           eyebrow="Clientes esperando resposta"
           title={
-            unanswered > 0
-              ? `${unanswered} ${unanswered === 1 ? "reclamação" : "reclamações"} sem resposta`
-              : "Todas as reclamações respondidas"
+            unanswered > 0 ? `${plural(unanswered, "avaliação precisa", "avaliações precisam")} de você` : "Nada esperando sua resposta"
           }
-          detail={unanswered > 0 ? "A Lia já deixou a resposta pronta — é só revisar e aprovar" : "Ver o que estão falando"}
+          detail={unanswered > 0 ? "Reclamações, perguntas e notas baixas. A Lia já deixou a resposta pronta" : "Ver o que estão falando"}
         />
         <TodayCard
           n={3}
@@ -288,9 +373,9 @@ function TodayCard({
     <li className="min-w-0">
       <Link
         href={href}
-        data-variant={tone === "alert" ? "alert" : n === 2 ? "mint" : n === 3 ? "sun" : "coral"}
         className={cn(
-          "today-card group focus-visible:ring-ember/50 flex h-full min-h-32 gap-3 rounded-2xl p-4 transition-all duration-200 outline-none focus-visible:ring-2 sm:p-5",
+          "today-card group focus-visible:ring-ember/50 flex h-full min-h-32 gap-3 rounded-2xl border p-4 outline-none focus-visible:ring-2 sm:p-5",
+          tone === "alert" && "border-red-200",
         )}
       >
         <span

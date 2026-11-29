@@ -1,0 +1,343 @@
+"use client";
+
+// "Conectar fontes": o dono cola as próprias chaves (cifradas no servidor) para trazer avaliações reais.
+import { useAction, useMutation, useQuery } from "convex/react";
+import { CheckCircle2, CircleDashed, KeyRound, Loader2, RefreshCw, Save, TriangleAlert, Unplug } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { Section } from "@/components/app/ui-bits";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
+import { relativeTime } from "@/lib/agents";
+import { cn } from "@/lib/utils";
+import { errorMessage } from "@/lib/errors";
+
+type Provider = "google_places" | "apify" | "instagram";
+type IngestProvider = "google_places" | "apify_google_maps" | "apify_reclameaqui" | "apify_ifood" | "instagram";
+type ConfigKey = "placeId" | "igUserId" | "reclameAquiSlug" | "ifoodUrl";
+
+const CARDS: Array<{
+  provider: Provider;
+  title: string;
+  method: string;
+  what: string;
+  secretLabel: string;
+  help: string;
+  /** Detalhe técnico para quem configura (fica recolhido em "Detalhes técnicos"). */
+  tech?: string;
+  fields: Array<{ key: ConfigKey; label: string; placeholder: string }>;
+  syncs: Array<{ provider: IngestProvider; label: string }>;
+}> = [
+  {
+    provider: "google_places",
+    title: "Google (Perfil da Empresa)",
+    method: "API oficial",
+    what: "Nota, total de avaliações, as 5 avaliações mais relevantes e o checklist de SEO local.",
+    secretLabel: "Chave de acesso do Google",
+    help: "Uma chave gratuita do Google Cloud. 1.000 consultas grátis por mês; depois ~US$ 25 a cada 1.000.",
+    tech: "No Google Cloud: ative “Places API (New)” e crie uma chave de API restrita a ela.",
+    fields: [{ key: "placeId", label: "Place ID (opcional, achamos pelo nome)", placeholder: "ChIJ..." }],
+    syncs: [{ provider: "google_places", label: "Google + SEO" }],
+  },
+  {
+    provider: "apify",
+    title: "Apify (raspagem)",
+    method: "raspagem",
+    what: "Mais avaliações do Google Maps, reclamações do Reclame Aqui e avaliações do iFood.",
+    secretLabel: "Token da API da Apify",
+    help: "apify.com → Settings → API & Integrations. O plano grátis dá US$ 5/mês. Preço aprox.: Maps US$ 0,30 por 1.000 reviews; Reclame Aqui US$ 10 por 1.000 reclamações; iFood ~US$ 0,02 por loja.",
+    fields: [
+      { key: "reclameAquiSlug", label: "Empresa no Reclame Aqui (slug ou link)", placeholder: "bora-comer" },
+      { key: "ifoodUrl", label: "Link da loja no iFood", placeholder: "https://www.ifood.com.br/delivery/..." },
+    ],
+    syncs: [
+      { provider: "apify_google_maps", label: "Google Maps" },
+      { provider: "apify_reclameaqui", label: "Reclame Aqui" },
+      { provider: "apify_ifood", label: "iFood" },
+    ],
+  },
+  {
+    provider: "instagram",
+    title: "Instagram",
+    method: "API oficial",
+    what: "Comentários dos clientes, Analytics (seguidores, alcance, melhores horários) e publicação real dos posts aprovados.",
+    secretLabel: "Token de acesso do Instagram (Meta Business)",
+    help: "Você gera o token no painel de desenvolvedor da Meta e cola aqui. Precisa de conta profissional (Business ou Creator) ligada a uma Página do Facebook.",
+    tech: "Instagram Graph API. Permissões: instagram_basic, instagram_manage_comments, instagram_manage_insights, instagram_content_publish e pages_read_engagement. Também aceita token do “Instagram API com Login do Instagram” (IGAA…).",
+    fields: [{ key: "igUserId", label: "ID da conta do Instagram", placeholder: "17841400000000000" }],
+    syncs: [{ provider: "instagram", label: "Comentários" }],
+  },
+];
+
+const PROVIDER_LABEL: Record<string, string> = {
+  google_places: "Google · API oficial",
+  apify_google_maps: "Google Maps · raspagem",
+  apify_reclameaqui: "Reclame Aqui · raspagem",
+  apify_ifood: "iFood · raspagem",
+  instagram: "Instagram · API oficial",
+};
+
+/** Sem iFood (nicho que não vende por app de delivery): tira o link da loja e o botão de sincronizar do iFood. */
+function withoutIfood(card: (typeof CARDS)[number]): (typeof CARDS)[number] {
+  if (card.provider !== "apify") return card;
+  return {
+    ...card,
+    what: "Mais avaliações do Google Maps e reclamações do Reclame Aqui.",
+    help: "apify.com → Settings → API & Integrations. O plano grátis dá US$ 5/mês. Preço aprox.: Maps US$ 0,30 por 1.000 reviews; Reclame Aqui US$ 10 por 1.000 reclamações.",
+    fields: card.fields.filter((f) => f.key !== "ifoodUrl"),
+    syncs: card.syncs.filter((s) => s.provider !== "apify_ifood"),
+  };
+}
+
+export function IntegrationsConnect({
+  businessId,
+  className,
+  showIfood = true,
+}: {
+  businessId: Id<"businesses">;
+  className?: string;
+  /** iFood só aparece para nicho de comida, ou quando o negócio já tem link/conexão do iFood. */
+  showIfood?: boolean;
+}) {
+  const connections = useQuery(api.integrations.connections, { businessId });
+  const ifood = showIfood || Boolean(connections?.some((c) => c.config.ifoodUrl || (c.provider === "ifood" && c.connected)));
+  const cards = ifood ? CARDS : CARDS.map(withoutIfood);
+  const runs = useQuery(api.ingest.store.recentRuns, { businessId });
+  const runAll = useAction(api.ingest.sync.runAll);
+  const [syncingAll, setSyncingAll] = useState(false);
+
+  return (
+    <Section
+      title="Conectar fontes"
+      hint="Cole a chave da sua conta para trazer avaliações reais. As chaves ficam cifradas no servidor e nunca voltam para a tela."
+      className={className}
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={syncingAll}
+          onClick={async () => {
+            setSyncingAll(true);
+            try {
+              const out = await runAll({ businessId });
+              toast.success(`Sincronizando: ${out.scheduled.join(", ")}`, {
+                description: out.skipped.length
+                  ? `Fora desta rodada: ${out.skipped.map((s) => `${s.label} (${s.reason})`).join("; ")}`
+                  : undefined,
+              });
+            } catch (error) {
+              toast.error(errorText(error));
+            } finally {
+              setSyncingAll(false);
+            }
+          }}
+        >
+          {syncingAll ? <Loader2 className="animate-spin" /> : <RefreshCw />} Sincronizar tudo
+        </Button>
+      }
+    >
+      {connections === undefined ? (
+        <div className="grid gap-3 md:grid-cols-3" aria-busy="true">
+          {CARDS.map((c) => (
+            <Skeleton key={c.provider} className="h-64 w-full rounded-xl" />
+          ))}
+        </div>
+      ) : (
+        <div className="grid gap-3 md:grid-cols-3">
+          {cards.map((card) => (
+            <ProviderCard
+              key={card.provider}
+              businessId={businessId}
+              card={card}
+              conn={connections.find((c) => c.provider === card.provider)}
+            />
+          ))}
+        </div>
+      )}
+
+      {runs && runs.length > 0 && (
+        <div className="mt-4">
+          <p className="text-muted-foreground mb-1.5 text-xs font-medium">Últimas coletas</p>
+          <ul className="space-y-1 text-xs">
+            {runs.slice(0, 5).map((r) => (
+              <li key={r._id} className="flex flex-wrap items-center gap-x-2">
+                {r.status === "rodando" ? (
+                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                ) : r.status === "ok" ? (
+                  <CheckCircle2 className="text-basil size-3" aria-hidden="true" />
+                ) : (
+                  <TriangleAlert className="text-destructive size-3" aria-hidden="true" />
+                )}
+                <span className="font-medium">{PROVIDER_LABEL[r.provider] ?? r.provider}</span>
+                <span className="text-muted-foreground">
+                  {r.status === "rodando"
+                    ? "coletando…"
+                    : r.status === "ok"
+                      ? `${r.fetched} lidos · ${r.inserted} novos`
+                      : (r.error ?? "erro")}{" "}
+                  · {relativeTime(r.startedAt)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+type Conn = {
+  provider: string;
+  connected: boolean;
+  serverKey: boolean;
+  last4: string | null;
+  status: string | null;
+  lastSyncAt: number | null;
+  lastError: string | null;
+  config: Record<ConfigKey, string | null>;
+};
+
+function ProviderCard({ businessId, card, conn }: { businessId: Id<"businesses">; card: (typeof CARDS)[number]; conn?: Conn }) {
+  const save = useAction(api.integrations.saveCredential);
+  const disconnect = useMutation(api.integrations.disconnect);
+  const runProvider = useAction(api.ingest.sync.runProvider);
+  const [secret, setSecret] = useState("");
+  const [config, setConfig] = useState<Partial<Record<ConfigKey, string>>>({});
+  const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState<string | null>(null);
+  const ready = Boolean(conn?.connected || conn?.serverKey);
+  const dirty = secret.trim().length > 0 || Object.values(config).some((v) => v !== undefined);
+
+  return (
+    <div className="flex min-w-0 flex-col rounded-xl border p-4">
+      <div className="mb-1 flex flex-wrap items-center gap-2">
+        <KeyRound className="text-muted-foreground size-4" aria-hidden="true" />
+        <h3 className="text-sm font-semibold">{card.title}</h3>
+        <span className="text-muted-foreground rounded-full border px-2 py-0.5 text-[11px]">{card.method}</span>
+      </div>
+      <p className="text-muted-foreground mb-3 text-xs">{card.what}</p>
+
+      <p className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+        {conn?.connected ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-800">
+            <CheckCircle2 className="size-3" aria-hidden="true" /> Conectado · ••••{conn.last4}
+          </span>
+        ) : conn?.serverKey ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-sky-900">
+            <CheckCircle2 className="size-3" aria-hidden="true" /> Usando a chave da equipe
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-stone-700">
+            <CircleDashed className="size-3" aria-hidden="true" /> Não conectado
+          </span>
+        )}
+        {conn?.lastSyncAt && <span className="text-muted-foreground">sincronizado {relativeTime(conn.lastSyncAt)}</span>}
+      </p>
+      {conn?.status === "erro" && conn.lastError && (
+        <p className="mb-3 rounded-lg bg-red-50 px-2 py-1.5 text-[11px] break-words text-red-800">{conn.lastError}</p>
+      )}
+
+      <div className="space-y-2.5">
+        <label className="block">
+          <span className="text-muted-foreground mb-1 block text-xs">{card.secretLabel}</span>
+          <Input
+            type="password"
+            autoComplete="off"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            placeholder={conn?.connected ? "Colar nova chave para trocar" : "Cole aqui"}
+          />
+        </label>
+        {card.fields.map((f) => (
+          <label key={f.key} className="block">
+            <span className="text-muted-foreground mb-1 block text-xs">{f.label}</span>
+            <Input
+              value={config[f.key] ?? conn?.config[f.key] ?? ""}
+              onChange={(e) => setConfig((c) => ({ ...c, [f.key]: e.target.value }))}
+              placeholder={f.placeholder}
+            />
+          </label>
+        ))}
+        <p className="text-muted-foreground text-[11px] leading-relaxed">{card.help}</p>
+        {card.tech && (
+          <details className="text-muted-foreground text-[11px] leading-relaxed">
+            <summary className="text-foreground/80 flex min-h-11 cursor-pointer items-center font-medium sm:min-h-0">
+              Detalhes técnicos
+            </summary>
+            <p className="mt-1 break-words">{card.tech}</p>
+          </details>
+        )}
+      </div>
+
+      <div className="mt-auto flex flex-wrap gap-2 pt-3">
+        <Button
+          size="sm"
+          disabled={saving || !dirty}
+          onClick={async () => {
+            setSaving(true);
+            try {
+              await save({ businessId, provider: card.provider, secret: secret.trim() || undefined, config });
+              setSecret("");
+              setConfig({});
+              toast.success(`${card.title}: salvo`);
+            } catch (error) {
+              toast.error(errorText(error));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? <Loader2 className="animate-spin" /> : <Save />} Salvar
+        </Button>
+        {card.syncs.map((s) => (
+          <Button
+            key={s.provider}
+            size="sm"
+            variant="outline"
+            disabled={!ready || syncing !== null}
+            title={ready ? undefined : "Salve uma chave primeiro"}
+            onClick={async () => {
+              setSyncing(s.provider);
+              try {
+                await runProvider({ businessId, provider: s.provider });
+                toast.success(`Sincronizando ${s.label} — a Lia lê o que chegar`);
+              } catch (error) {
+                toast.error(errorText(error));
+              } finally {
+                setSyncing(null);
+              }
+            }}
+          >
+            {syncing === s.provider ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            {card.syncs.length > 1 ? s.label : "Sincronizar agora"}
+          </Button>
+        ))}
+        {conn?.connected && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn("text-muted-foreground touch-hit")}
+            onClick={async () => {
+              try {
+                await disconnect({ businessId, provider: card.provider });
+                toast.success(`${card.title}: chave removida`);
+              } catch (error) {
+                toast.error(errorText(error));
+              }
+            }}
+          >
+            <Unplug /> Remover
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** ConvexError traz a mensagem em `data`; erros comuns, em `message`. */
+function errorText(error: unknown): string {
+  return errorMessage(error);
+}

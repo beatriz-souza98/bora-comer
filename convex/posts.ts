@@ -1,10 +1,35 @@
 // Ciclo de vida do post: rascunho → aprovação humana → agendado → publicado.
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
-import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
-import type { Doc } from "./_generated/dataModel";
+import { internalAction, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+import { instagramCreds, type Rows } from "./ingest/credentials";
+import { fetchJson } from "./ingest/http";
+import {
+  captionWithTags,
+  carouselChildPayload,
+  decidePublishRecovery,
+  publishContentKey,
+  carouselPayload,
+  graphBase,
+  imagePayload,
+  MEDIA_METRICS,
+  parseMediaInsights,
+  parsePublishingLimit,
+  preferredHours,
+  profileTextOf,
+  publishGate,
+  publishPlan,
+  reelPayload,
+  type PublishPlan,
+} from "./lib/instagram";
+import { isFoodNiche } from "./lib/niche";
 import { bestSlot } from "./lib/schedule";
+import { linksByPost } from "./links";
 import { engagementRate, learnings, simulateMetrics, type Metrics, type PostFeatures } from "./lib/learning";
+import { docMutation, guestOwnerFromAuth, tenantQuery, viewerOf, visibleToViewer, type Tenant } from "./lib/tenancy";
+import { aspectValidator, LIMITS, normalizeSlides, parseHashtags, slideValidator, validateSlides } from "./lib/slides";
+import { publicMediaUrl } from "./media";
 
 const takeValidator = v.object({ mediaId: v.id("media"), start: v.number(), end: v.number(), overlay: v.string() });
 
@@ -25,98 +50,316 @@ export const insert = internalMutation({
     scheduledFor: v.number(),
     deadline: v.optional(v.number()),
     rationale: v.string(),
+    principles: v.optional(v.array(v.string())),
+    formatPlan: v.optional(
+      v.object({
+        objective: v.union(v.literal("alcance"), v.literal("engajamento"), v.literal("venda")),
+        reason: v.string(),
+        suggestions: v.array(v.string()),
+        trialReel: v.boolean(),
+      }),
+    ),
+    // Biblioteca por visitante: quem pediu o post (convidado da demo). Sem ele, vale a identidade da chamada.
+    createdByUserId: v.optional(v.id("users")),
   },
   handler: async (ctx, args) => {
     // A tendência pode ter sido apagada/recalculada pelo Radar entre o clique e a gravação.
-    if (args.trendId && (await ctx.db.get(args.trendId))) await ctx.db.patch(args.trendId, { status: "usada" });
+    // Ids de outro negócio são descartados (guarda de tenant também nas mutations internas).
+    const trend = args.trendId ? await ctx.db.get(args.trendId) : null;
+    if (trend && trend.businessId === args.businessId) await ctx.db.patch(trend._id, { status: "usada" });
     else args.trendId = undefined;
-    if (args.insightId && !(await ctx.db.get(args.insightId))) args.insightId = undefined;
-    return ctx.db.insert("posts", { ...args, status: "aprovacao", render: { status: "preview" }, createdAt: Date.now() });
+    const insight = args.insightId ? await ctx.db.get(args.insightId) : null;
+    if (!insight || insight.businessId !== args.businessId) args.insightId = undefined;
+    // Biblioteca por visitante: o post é de quem pediu; sem isso (scheduler), do convidado dono das fotos
+    // usadas. Foto privada de OUTRO convidado nunca entra (nem num post compartilhado).
+    const media = new Map<string, Doc<"media"> | null>();
+    for (const t of args.takes) if (!media.has(t.mediaId)) media.set(t.mediaId, await ctx.db.get(t.mediaId));
+    const owners = [...new Set([...media.values()].map((m) => m?.uploaderUserId).filter((u): u is Id<"users"> => Boolean(u)))];
+    const createdByUserId =
+      args.createdByUserId ?? (await guestOwnerFromAuth(ctx, args.businessId)) ?? (owners.length === 1 ? owners[0] : undefined);
+    const takes = args.takes.filter((t) => {
+      const m = media.get(t.mediaId);
+      return m && m.businessId === args.businessId && visibleToViewer(m.uploaderUserId, createdByUserId);
+    });
+    if (!takes.length) throw new ConvexError("Nenhuma foto da biblioteca disponível para este post.");
+    return ctx.db.insert("posts", {
+      ...args,
+      takes,
+      createdByUserId,
+      status: "aprovacao",
+      render: { status: "preview" },
+      createdAt: Date.now(),
+    });
   },
 });
 
-export const list = query({
-  args: { businessId: v.id("businesses") },
-  handler: async (ctx, { businessId }) => {
-    const posts = await ctx.db
+/**
+ * Posts visíveis para `viewer` (biblioteca por visitante: o post de um convidado só aparece para ele).
+ * Sem `viewer`, usa a identidade da chamada (sem identidade → só os compartilhados).
+ */
+export async function listData(ctx: QueryCtx, businessId: Id<"businesses">, viewer?: Id<"users"> | null) {
+  const who = viewer === undefined ? await viewerOf(ctx) : viewer;
+  const posts = (
+    await ctx.db
       .query("posts")
       .withIndex("by_business", (q) => q.eq("businessId", businessId))
       .order("desc")
-      .collect();
-    const mediaIds = [...new Set(posts.flatMap((p) => p.takes.map((t) => t.mediaId)))];
-    const media = new Map<string, { url: string | null; kind: Doc<"media">["kind"] }>();
-    for (const id of mediaIds) {
-      const m = await ctx.db.get(id);
-      if (m) media.set(id, { kind: m.kind, url: m.storageId ? await ctx.storage.getUrl(m.storageId) : (m.publicPath ?? null) });
-    }
-    return posts.map((p) => ({
-      ...p,
-      takes: p.takes.map((t) => ({ ...t, url: media.get(t.mediaId)?.url ?? null, kind: media.get(t.mediaId)?.kind ?? "image" })),
-    }));
-  },
+      .collect()
+  ).filter((p) => visibleToViewer(p.createdByUserId, who));
+  const mediaIds = [...new Set(posts.flatMap((p) => p.takes.map((t) => t.mediaId)))];
+  const media = new Map<string, { url: string | null; kind: Doc<"media">["kind"] }>();
+  for (const id of mediaIds) {
+    const m = await ctx.db.get(id);
+    // Segunda camada: foto privada de outro convidado nunca devolve URL.
+    if (m && visibleToViewer(m.uploaderUserId, who))
+      media.set(id, { kind: m.kind, url: m.storageId ? await ctx.storage.getUrl(m.storageId) : (m.publicPath ?? null) });
+  }
+  // Cliques REAIS do link rastreado (/r/<code>), sempre separados do whatsappClicks simulado de `metrics`.
+  const real = await linksByPost(ctx, businessId);
+  return posts.map((p) => ({
+    ...p,
+    takes: p.takes.map((t) => ({ ...t, url: media.get(t.mediaId)?.url ?? null, kind: media.get(t.mediaId)?.kind ?? "image" })),
+    realWhatsappClicks: real.get(p._id)?.clicks ?? null,
+    trackedLink: real.get(p._id)?.link ?? null,
+  }));
+}
+
+export const list = tenantQuery({
+  args: {},
+  handler: async (ctx, { businessId }) => listData(ctx, businessId, ctx.tenant.userId),
 });
 
-export const updateDraft = mutation({
-  args: { postId: v.id("posts"), caption: v.optional(v.string()), hook: v.optional(v.string()), scheduledFor: v.optional(v.number()) },
+const postMutation = docMutation("posts", "postId");
+
+/** Post de outro visitante é "não encontrado" (mesmo erro de id cruzado: não vaza a existência). */
+function assertPostVisible(ctx: { doc: Doc<"posts">; tenant: Tenant }): void {
+  if (!visibleToViewer(ctx.doc.createdByUserId, ctx.tenant.userId)) throw new ConvexError("Item não encontrado.");
+}
+
+export const updateDraft = postMutation({
+  perm: "conteudo_criar",
+  args: { caption: v.optional(v.string()), hook: v.optional(v.string()), scheduledFor: v.optional(v.number()) },
   handler: async (ctx, { postId, ...patch }) => {
-    const post = await ctx.db.get(postId);
-    if (!post || post.status !== "aprovacao") throw new Error("Só dá para editar posts aguardando aprovação.");
+    assertPostVisible(ctx);
+    const post = ctx.doc;
+    if (post.status !== "aprovacao") throw new ConvexError("Só dá para editar posts aguardando aprovação.");
     const clean = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
     await ctx.db.patch(postId, clean);
   },
 });
 
-export const approve = mutation({
-  args: { postId: v.id("posts") },
-  handler: async (ctx, { postId }) => {
-    const post = await ctx.db.get(postId);
-    if (!post) throw new Error("Post não encontrado.");
-    // Idempotente: um segundo clique em "Aprovar" não agenda outra publicação.
-    if (post.status !== "aprovacao") return { scheduledFor: post.scheduledFor };
-    // Horário sugerido já passou (post ficou parado na fila): recalcula sem empilhar com os já agendados.
-    let scheduledFor = post.scheduledFor;
-    if (scheduledFor < Date.now() + 10 * 60000) {
-      const others = await ctx.db
-        .query("posts")
-        .withIndex("by_business", (q) => q.eq("businessId", post.businessId))
-        .collect();
-      const occupied = others.filter((o) => o._id !== postId && o.status === "agendado").map((o) => o.scheduledFor);
-      scheduledFor = bestSlot(Date.now(), post.deadline && post.deadline > Date.now() ? post.deadline : undefined, occupied);
+/** Editor do Estúdio: grava slides (foto real + textos), proporção e, opcionalmente, legenda/hashtags. */
+export const saveSlides = postMutation({
+  perm: "conteudo_criar",
+  args: {
+    slides: v.array(slideValidator),
+    aspect: aspectValidator,
+    caption: v.optional(v.string()),
+    hashtags: v.optional(v.array(v.string())),
+  },
+  handler: async (ctx, { postId, slides, aspect, caption, hashtags }) => {
+    assertPostVisible(ctx);
+    const post = ctx.doc;
+    if (post.status !== "rascunho" && post.status !== "aprovacao") {
+      throw new ConvexError("Só dá para editar posts em rascunho ou aguardando aprovação.");
     }
-    await ctx.db.patch(postId, { status: "agendado", scheduledFor });
-    if (process.env.SHOTSTACK_API_KEY && post.format === "reel") {
-      await ctx.db.patch(postId, { render: { status: "renderizando", provider: "shotstack" } });
-      await ctx.scheduler.runAfter(0, internal.posts.render, { postId });
+    const clean = normalizeSlides(slides);
+    const error = validateSlides(clean);
+    if (error) throw new ConvexError(error);
+    if (caption !== undefined && caption.length > LIMITS.caption) {
+      throw new ConvexError(`Legenda com mais de ${LIMITS.caption} caracteres.`);
     }
-    await ctx.scheduler.runAt(Math.max(Date.now(), scheduledFor), internal.posts.publish, { postId });
-    return { scheduledFor };
+    // Regra da casa: só mídia REAL da biblioteca deste negócio. O caminho público vem do banco, nunca do cliente.
+    const loadOwnMedia = async (mediaId: Id<"media">) => {
+      const media = await ctx.db.get(mediaId);
+      if (!media || media.businessId !== post.businessId || !visibleToViewer(media.uploaderUserId, ctx.tenant.userId))
+        throw new ConvexError("Foto fora da biblioteca deste negócio.");
+      // Foto privada do convidado só entra em post dele (num post compartilhado, todos veriam).
+      if (media.uploaderUserId && media.uploaderUserId !== post.createdByUserId)
+        throw new ConvexError("As fotos que você subiu na demo só entram nos posts criados por você.");
+      return media;
+    };
+    const resolved = [];
+    for (const raw of clean) {
+      const slide = { ...raw };
+      delete slide.publicPath;
+      // Foto sobreposta (camada "imagem") segue a mesma regra do fundo: só foto real deste negócio.
+      for (const layer of slide.layers) {
+        if (layer.kind !== "imagem") continue;
+        const media = await loadOwnMedia(layer.mediaId);
+        if (media.kind !== "image") throw new ConvexError("A foto sobreposta precisa ser uma foto (não vídeo).");
+      }
+      if (!slide.mediaId) {
+        resolved.push(slide);
+        continue;
+      }
+      const media = await loadOwnMedia(slide.mediaId);
+      resolved.push(media.publicPath ? { ...slide, publicPath: media.publicPath } : slide);
+    }
+    // Slides mudaram: os JPEGs gerados na aprovação anterior ficam velhos e nunca podem ser publicados.
+    for (const id of post.slideImages ?? []) await ctx.storage.delete(id).catch(() => undefined);
+    await ctx.db.patch(postId, {
+      slides: resolved,
+      slideImages: undefined,
+      aspect,
+      ...(caption !== undefined && { caption }),
+      ...(hashtags !== undefined && { hashtags: parseHashtags(hashtags.join(" ")) }),
+    });
   },
 });
 
-export const reject = mutation({
-  args: { postId: v.id("posts") },
-  handler: async (ctx, { postId }) => {
-    const post = await ctx.db.get(postId);
-    if (!post || post.status !== "aprovacao") return;
-    await ctx.db.patch(postId, { status: "rejeitado" });
-    // A tendência volta para o radar: rejeitar o post não significa que o assunto morreu.
-    if (post.trendId) {
-      const trend = await ctx.db.get(post.trendId);
-      if (trend?.status === "usada") await ctx.db.patch(post.trendId, { status: "ativa" });
-    }
+export const approve = postMutation({
+  perm: "conteudo_publicar",
+  args: {},
+  handler: async (ctx) => {
+    assertPostVisible(ctx);
+    return approvePost(ctx, ctx.doc);
   },
 });
 
-export const publishNow = mutation({
-  args: { postId: v.id("posts") },
-  handler: async (ctx, { postId }) => {
-    const post = await ctx.db.get(postId);
-    // Só antecipa o que já foi aprovado pelo dono.
-    if (!post || post.status !== "agendado") throw new Error("Só dá para publicar agora posts já aprovados.");
-    await ctx.db.patch(postId, { scheduledFor: Date.now() });
-    await ctx.scheduler.runAfter(0, internal.posts.publish, { postId });
+/** Aprovação (Estúdio e WhatsApp): agenda no melhor horário. Quem chama já conferiu acesso e visibilidade. */
+export async function approvePost(ctx: MutationCtx, post: Doc<"posts">): Promise<{ scheduledFor: number }> {
+  const postId = post._id;
+  // Idempotente: um segundo clique em "Aprovar" não agenda outra publicação.
+  if (post.status !== "aprovacao") return { scheduledFor: post.scheduledFor };
+  // Horário sugerido já passou (post ficou parado na fila): recalcula sem empilhar com os já agendados.
+  let scheduledFor = post.scheduledFor;
+  if (scheduledFor < Date.now() + 10 * 60000) {
+    const others = await ctx.db
+      .query("posts")
+      .withIndex("by_business", (q) => q.eq("businessId", post.businessId))
+      .collect();
+    const occupied = others.filter((o) => o._id !== postId && o.status === "agendado").map((o) => o.scheduledFor);
+    // Com Analytics real do Instagram, os horários que mais renderam no perfil têm prioridade.
+    const snapshot = await ctx.db
+      .query("socialSnapshots")
+      .withIndex("by_business", (q) => q.eq("businessId", post.businessId))
+      .order("desc")
+      .first();
+    scheduledFor = bestSlot(
+      Date.now(),
+      post.deadline && post.deadline > Date.now() ? post.deadline : undefined,
+      occupied,
+      preferredHours(snapshot?.byHour),
+      isFoodNiche((await ctx.db.get(post.businessId))?.niche),
+    );
+  }
+  await ctx.db.patch(postId, { status: "agendado", scheduledFor, publishBlock: undefined });
+  // Shotstack só como reserva: Reel já renderizado no navegador não é refeito na nuvem.
+  if (process.env.SHOTSTACK_API_KEY && post.format === "reel" && post.render.status !== "pronto") {
+    await ctx.db.patch(postId, { render: { status: "renderizando", provider: "shotstack" } });
+    await ctx.scheduler.runAfter(0, internal.posts.render, { postId });
+  }
+  await ctx.scheduler.runAt(Math.max(Date.now(), scheduledFor), internal.posts.publish, { postId });
+  return { scheduledFor };
+}
+
+export const reject = postMutation({
+  perm: "conteudo_publicar",
+  args: {},
+  handler: async (ctx) => {
+    assertPostVisible(ctx);
+    await rejectPost(ctx, ctx.doc);
   },
 });
+
+/** Rejeição (Estúdio e WhatsApp). Quem chama já conferiu acesso e visibilidade. */
+export async function rejectPost(ctx: MutationCtx, post: Doc<"posts">): Promise<void> {
+  const postId = post._id;
+  if (post.status !== "aprovacao") return;
+  // Os JPEGs dos slides nunca serão publicados: libera o storage.
+  for (const id of post.slideImages ?? []) await ctx.storage.delete(id).catch(() => undefined);
+  await ctx.db.patch(postId, { status: "rejeitado", slideImages: undefined });
+  // A tendência volta para o radar: rejeitar o post não significa que o assunto morreu.
+  if (post.trendId) {
+    const trend = await ctx.db.get(post.trendId);
+    if (trend?.status === "usada") await ctx.db.patch(post.trendId, { status: "ativa" });
+  }
+}
+
+// Publicar de verdade (Instagram) é da equipe: o convidado da demo só aprova (agendamento simulado).
+export const publishNow = postMutation({
+  perm: "conteudo_publicar",
+  args: {},
+  handler: async (ctx) => {
+    assertPostVisible(ctx);
+    await publishPostNow(ctx, ctx.doc);
+  },
+});
+
+/** Antecipa a publicação de um post já aprovado (Estúdio e WhatsApp). */
+export async function publishPostNow(ctx: MutationCtx, post: Doc<"posts">): Promise<void> {
+  // Só antecipa o que já foi aprovado pelo dono.
+  if (post.status !== "agendado") throw new ConvexError("Só dá para publicar agora posts já aprovados.");
+  await ctx.db.patch(post._id, { scheduledFor: Date.now(), publishBlock: undefined });
+  await ctx.scheduler.runAfter(0, internal.posts.publish, { postId: post._id, manual: true });
+}
+
+/**
+ * Estúdio, ao aprovar um post com slides: o navegador gera um JPEG por slide (render-slide), sobe no
+ * storage e grava aqui, ANTES do approve — assim a publicação nunca roda sem as imagens.
+ */
+export const setSlideImages = postMutation({
+  perm: "conteudo_publicar",
+  args: { storageIds: v.array(v.id("_storage")) },
+  handler: async (ctx, { postId, storageIds }) => {
+    assertPostVisible(ctx);
+    const post = ctx.doc;
+    for (const id of storageIds)
+      if (!(await ctx.db.system.get(id))) throw new ConvexError("Imagem não encontrada — tente aprovar de novo.");
+    if (post.status !== "aprovacao") throw new ConvexError("Só dá para trocar as imagens antes de aprovar.");
+    if (!post.slides?.length || storageIds.length !== post.slides.length) {
+      throw new ConvexError("Número de imagens diferente do número de slides.");
+    }
+    for (const id of post.slideImages ?? []) if (!storageIds.includes(id)) await ctx.storage.delete(id).catch(() => undefined);
+    await ctx.db.patch(postId, { slideImages: storageIds });
+  },
+});
+
+/** Teto do MP4 gerado no navegador (Reel de até 60 s em 1080x1920 fica bem abaixo disso). */
+const MAX_REEL_BYTES = 120 * 1024 * 1024;
+
+/**
+ * Estúdio: o navegador gerou o MP4 do Reel com a MESMA composição do preview (Remotion, WebCodecs)
+ * e subiu no storage. A URL pública vira o video_url da publicação — sem servidor de vídeo.
+ */
+export const setVideoRender = postMutation({
+  perm: "conteudo_criar",
+  args: { storageId: v.id("_storage") },
+  handler: async (ctx, { storageId }) => {
+    assertPostVisible(ctx);
+    await applyVideoRender(ctx, ctx.doc, storageId);
+  },
+});
+
+/** Grava o MP4 gerado no navegador como o vídeo do Reel (Estúdio e link de prévia do WhatsApp). */
+export async function applyVideoRender(ctx: MutationCtx, post: Doc<"posts">, storageId: Id<"_storage">): Promise<string> {
+  const postId = post._id;
+  const drop = () => ctx.storage.delete(storageId).catch(() => undefined);
+  if (post.format !== "reel") {
+    await drop();
+    throw new ConvexError("Só Reels têm vídeo para gerar.");
+  }
+  if (post.status === "publicado" || post.status === "rejeitado") {
+    await drop();
+    throw new ConvexError("Este post já saiu da fila.");
+  }
+  const meta = await ctx.db.system.get(storageId);
+  if (!meta) throw new ConvexError("Vídeo não encontrado — gere de novo.");
+  if ((meta.contentType && !meta.contentType.startsWith("video/")) || meta.size > MAX_REEL_BYTES) {
+    await drop();
+    throw new ConvexError("Arquivo de vídeo inválido ou grande demais.");
+  }
+  const url = await ctx.storage.getUrl(storageId);
+  if (!url) throw new ConvexError("Não deu para ler o vídeo enviado.");
+  const previous = post.render.provider === "navegador" ? post.render.jobId : undefined;
+  if (previous && previous !== storageId) await ctx.storage.delete(previous as Id<"_storage">).catch(() => undefined);
+  await ctx.db.patch(postId, {
+    render: { status: "pronto", provider: "navegador", jobId: storageId, url },
+    publishBlock: undefined,
+  });
+  return url;
+}
 
 /** Claim atômico: só uma execução de publish passa de "agendado" para "publicando". */
 export const claimPublish = internalMutation({
@@ -131,6 +374,7 @@ export const claimPublish = internalMutation({
 
 export type PostWithUrls = Omit<Doc<"posts">, "takes"> & {
   takes: Array<Doc<"posts">["takes"][number] & { kind: "image" | "video"; url: string | null }>;
+  slideImageUrls: Array<string | null>;
 };
 
 export const getInternal = internalQuery({
@@ -141,17 +385,19 @@ export const getInternal = internalQuery({
     const takes = await Promise.all(
       post.takes.map(async (t) => {
         const m = await ctx.db.get(t.mediaId);
-        return { ...t, kind: m?.kind ?? "image", url: m?.storageId ? await ctx.storage.getUrl(m.storageId) : (m?.publicPath ?? null) };
+        return { ...t, kind: m?.kind ?? "image", url: m?.storageId ? await ctx.storage.getUrl(m.storageId) : m?.publicPath ? publicMediaUrl(m.publicPath) : null };
       }),
     );
-    return { ...post, takes };
+    const slideImageUrls = await Promise.all((post.slideImages ?? []).map((id) => ctx.storage.getUrl(id)));
+    return { ...post, takes, slideImageUrls };
   },
 });
 
 export const patchInternal = internalMutation({
   args: {
     postId: v.id("posts"),
-    status: v.optional(v.union(v.literal("agendado"), v.literal("publicado"), v.literal("rejeitado"))),
+    status: v.optional(v.union(v.literal("aprovacao"), v.literal("agendado"), v.literal("publicado"), v.literal("rejeitado"))),
+    publishBlock: v.optional(v.object({ reason: v.string(), at: v.number() })),
     render: v.optional(
       v.object({
         status: v.union(v.literal("preview"), v.literal("renderizando"), v.literal("pronto"), v.literal("erro")),
@@ -270,17 +516,109 @@ export const pollRender = internalAction({
   },
 });
 
-/** Publicação. Com IG_USER_ID + IG_ACCESS_TOKEN e render pronto, usa a Instagram Graph API; senão, simula. */
+export const publishContext = internalQuery({
+  args: { businessId: v.id("businesses") },
+  handler: async (ctx, { businessId }) => {
+    const business = await ctx.db.get(businessId);
+    if (!business) throw new Error("Negócio não encontrado.");
+    const knowledge = await ctx.db
+      .query("knowledge")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId))
+      .collect();
+    const rows = await ctx.db
+      .query("integrations")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId))
+      .collect();
+    return { business, knowledge, rows };
+  },
+});
+
+type GraphResult = { id?: string; error?: { message: string } };
+
+async function graphPost(base: string, path: string, body: Record<string, unknown>, token: string): Promise<string> {
+  const res = await fetchJson<GraphResult>(
+    `${base}/${path}`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, access_token: token }) },
+    60000,
+    "Instagram",
+  );
+  if (!res.id) throw new Error(res.error?.message || "Instagram não devolveu o id do container");
+  return res.id;
+}
+
+/** Espera o container ficar FINISHED (vídeo demora; imagem costuma ser imediata). */
+async function waitContainer(base: string, id: string, token: string, tries: number, delayMs: number) {
+  for (let i = 0; i < tries; i++) {
+    const st = await fetchJson<{ status_code?: string }>(
+      `${base}/${id}?${new URLSearchParams({ fields: "status_code", access_token: token })}`,
+      {},
+      20000,
+      "Instagram",
+    );
+    if (st.status_code === "FINISHED" || st.status_code === "PUBLISHED") return;
+    if (st.status_code === "ERROR" || st.status_code === "EXPIRED") throw new Error(`Instagram recusou a mídia (${st.status_code})`);
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  throw new Error("O Instagram ainda está processando a mídia — tente publicar de novo em alguns minutos.");
+}
+
+/** Cria o(s) container(s) conforme o plano e devolve o id do container final (ainda NÃO publicado). */
+async function createContainer(base: string, igUser: string, token: string, plan: Exclude<PublishPlan, { kind: "none" }>, caption: string) {
+  const user = encodeURIComponent(igUser);
+  if (plan.kind === "reel") return graphPost(base, `${user}/media`, reelPayload(plan.videoUrl, caption), token);
+  if (plan.kind === "image") return graphPost(base, `${user}/media`, imagePayload(plan.imageUrl, caption), token);
+  const children: string[] = [];
+  for (const url of plan.imageUrls) children.push(await graphPost(base, `${user}/media`, carouselChildPayload(url), token));
+  for (const id of children) await waitContainer(base, id, token, 10, 3000);
+  return graphPost(base, `${user}/media`, carouselPayload(children, caption), token);
+}
+
+/** Lê o estado do container e as mídias recentes do perfil (cada leitura pode falhar sozinha). */
+async function recoveryFacts(base: string, igUser: string, token: string, creationId: string) {
+  const status = await fetchJson<{ status_code?: string }>(
+    `${base}/${encodeURIComponent(creationId)}?${new URLSearchParams({ fields: "status_code", access_token: token })}`,
+    {},
+    20000,
+    "Instagram",
+  )
+    .then((r) => r.status_code)
+    .catch(() => undefined);
+  const recent = await fetchJson<{ data?: Array<{ id: string; caption?: string; timestamp?: string }> }>(
+    `${base}/${encodeURIComponent(igUser)}/media?${new URLSearchParams({ fields: "id,caption,timestamp", limit: "10", access_token: token })}`,
+    {},
+    20000,
+    "Instagram",
+  )
+    .then((r) => r.data ?? [])
+    .catch(() => undefined);
+  return { status, recent };
+}
+
+export const recordPublishAttempt = internalMutation({
+  args: { postId: v.id("posts"), creationId: v.optional(v.string()), contentKey: v.optional(v.string()) },
+  handler: async (ctx, { postId, creationId, contentKey }) => {
+    const now = Date.now();
+    await ctx.db.patch(postId, { publishAttempt: creationId ? { key: `${postId}:${now}`, at: now, creationId, contentKey } : undefined });
+  },
+});
+
+/**
+ * Publicação. Sempre passa pela trava de promessas (lib/guards) antes. Com Instagram conectado
+ * (chave do cliente ou do servidor), publica de verdade — automático só com businesses.autoPublish;
+ * senão espera o dono clicar em "Publicar agora". Sem Instagram, simula (rotulado como simulado).
+ */
 export const publish = internalAction({
-  args: { postId: v.id("posts") },
-  handler: async (ctx, { postId }) => {
+  args: { postId: v.id("posts"), manual: v.optional(v.boolean()) },
+  handler: async (ctx, { postId, manual }) => {
     const post: PostWithUrls | null = await ctx.runQuery(internal.posts.getInternal, { postId });
     if (!post || post.status !== "agendado") return;
+    // Reagendamentos antigos (o dono mudou o horário ou já clicou em publicar): não antecipa.
+    if (!manual && post.scheduledFor > Date.now() + 60000) return;
     if (!(await ctx.runMutation(internal.posts.claimPublish, { postId }))) return;
     // Com render externo em andamento, espera o MP4 ficar pronto (até ~10 min).
     if (post.render.status === "renderizando") {
       await ctx.runMutation(internal.posts.patchInternal, { postId, status: "agendado" });
-      await ctx.scheduler.runAfter(60000, internal.posts.publish, { postId });
+      await ctx.scheduler.runAfter(60000, internal.posts.publish, { postId, manual });
       return;
     }
     const runId = await ctx.runMutation(internal.runs.start, {
@@ -288,43 +626,17 @@ export const publish = internalAction({
       agent: "maya",
       task: `Publicando "${post.title}"`,
     });
-    const igUser = process.env.IG_USER_ID;
-    const igToken = process.env.IG_ACCESS_TOKEN;
+    const block = async (reason: string) => {
+      await ctx.runMutation(internal.posts.patchInternal, { postId, status: "aprovacao", publishBlock: { reason, at: Date.now() } });
+      await ctx.runMutation(internal.runs.finish, { runId, status: "erro", detail: reason.slice(0, 300) });
+    };
     try {
-      if (igUser && igToken && post.format === "reel" && post.render.status === "pronto" && post.render.url) {
-        const graph = "https://graph.facebook.com/v23.0";
-        const caption = `${post.caption}\n\n${post.hashtags.join(" ")}`;
-        const container = await fetch(`${graph}/${igUser}/media`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ media_type: "REELS", video_url: post.render.url, caption, access_token: igToken }),
-        }).then((r) => r.json() as Promise<{ id?: string; error?: { message: string } }>);
-        if (!container.id) throw new Error(container.error?.message || "Falha ao criar container no Instagram");
-        // Vídeo precisa terminar de processar no Instagram antes do media_publish.
-        for (let i = 0; i < 20; i++) {
-          const st = (await fetch(`${graph}/${container.id}?fields=status_code&access_token=${igToken}`).then((r) => r.json())) as {
-            status_code?: string;
-          };
-          if (st.status_code === "FINISHED") break;
-          if (st.status_code === "ERROR" || st.status_code === "EXPIRED") throw new Error(`Instagram recusou o vídeo (${st.status_code})`);
-          await new Promise((r) => setTimeout(r, 6000));
-        }
-        const published = await fetch(`${graph}/${igUser}/media_publish`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ creation_id: container.id, access_token: igToken }),
-        }).then((r) => r.json() as Promise<{ id?: string; error?: { message: string } }>);
-        if (!published.id) throw new Error(published.error?.message || "Falha ao publicar no Instagram");
-        await ctx.runMutation(internal.posts.patchInternal, {
-          postId,
-          status: "publicado",
-          publishedAt: Date.now(),
-          publishMode: "instagram",
-          igMediaId: published.id,
-        });
-        await ctx.scheduler.runAfter(60 * 60 * 1000, internal.posts.collectMetrics, { postId });
-        await ctx.runMutation(internal.runs.finish, { runId, status: "ok", detail: "Publicado no Instagram" });
-      } else {
+      const { business, knowledge, rows } = await ctx.runQuery(internal.posts.publishContext, { businessId: post.businessId });
+      const gate = publishGate(post, profileTextOf(business, knowledge));
+      if (gate) return await block(gate);
+
+      const creds = await instagramCreds(rows as Rows, business);
+      if (!creds) {
         await ctx.runMutation(internal.posts.patchInternal, {
           postId,
           status: "publicado",
@@ -334,10 +646,107 @@ export const publish = internalAction({
         // Demo: métricas simuladas chegam em segundos para mostrar o loop de aprendizado.
         await ctx.scheduler.runAfter(15000, internal.posts.collectMetrics, { postId });
         await ctx.runMutation(internal.runs.finish, { runId, status: "ok", detail: "Publicação simulada (sem conta Instagram conectada)" });
+        return;
       }
+      if (!manual && !business.autoPublish) {
+        await ctx.runMutation(internal.posts.patchInternal, { postId, status: "agendado" });
+        await ctx.runMutation(internal.runs.finish, {
+          runId,
+          status: "ok",
+          detail: "Horário chegou, mas a publicação automática está desligada — use “Publicar agora” no Estúdio",
+        });
+        return;
+      }
+      const plan = publishPlan({ ...post, imageTakeUrls: post.takes.filter((t) => t.kind === "image").map((t) => t.url) });
+      if (plan.kind === "none") return await block(`Não deu para publicar no Instagram: ${plan.reason}.`);
+
+      const base = graphBase(creds.token);
+      // Limite de publicações por 24h (content_publishing_limit). Carrossel conta como 1.
+      const quota = parsePublishingLimit(
+        await fetchJson(
+          `${base}/${encodeURIComponent(creds.igUserId)}/content_publishing_limit?${new URLSearchParams({ fields: "quota_usage,config", access_token: creds.token })}`,
+          {},
+          20000,
+          "Instagram",
+        ).catch(() => null),
+      );
+      if (quota.used >= quota.total) {
+        await ctx.runMutation(internal.posts.patchInternal, { postId, status: "agendado" });
+        await ctx.scheduler.runAfter(60 * 60 * 1000, internal.posts.publish, { postId, manual: true });
+        await ctx.runMutation(internal.runs.finish, {
+          runId,
+          status: "ok",
+          detail: `Limite de ${quota.total} publicações em 24h atingido; nova tentativa em 1h`,
+        });
+        return;
+      }
+      const caption = captionWithTags(post.caption, post.hashtags);
+      const user = encodeURIComponent(creds.igUserId);
+      const waitFor = (id: string) =>
+        plan.kind === "reel" ? waitContainer(base, id, creds.token, 20, 6000) : waitContainer(base, id, creds.token, 10, 3000);
+      const contentKey = publishContentKey(caption, plan);
+      let igMediaId: string | null | undefined;
+      let creationId: string | undefined;
+
+      // Tentativa anterior criou o container e caiu antes de confirmar: confere antes de publicar de novo.
+      const previous = post.publishAttempt;
+      if (previous) {
+        const facts = await recoveryFacts(base, creds.igUserId, creds.token, previous.creationId);
+        const decision = decidePublishRecovery({
+          containerStatus: facts.status,
+          recentMedia: facts.recent,
+          caption,
+          attemptAt: previous.at,
+          now: Date.now(),
+          contentMatches: previous.contentKey ? previous.contentKey === contentKey : undefined,
+        });
+        await ctx.runMutation(internal.runs.log, { runId, line: `Retomando publicação anterior: ${decision.action}` });
+        if (decision.action === "already_published") igMediaId = decision.mediaId;
+        else if (decision.action === "publish_existing") creationId = previous.creationId;
+        else if (decision.action === "wait") {
+          await ctx.runMutation(internal.posts.patchInternal, {
+            postId,
+            status: "agendado",
+            publishBlock: { reason: `Conferindo a publicação anterior: ${decision.reason}. Nova tentativa em 5 min.`, at: Date.now() },
+          });
+          await ctx.scheduler.runAfter(5 * 60 * 1000, internal.posts.publish, { postId, manual: true });
+          await ctx.runMutation(internal.runs.finish, {
+            runId,
+            status: "ok",
+            detail: `Aguardando para não publicar duas vezes (${decision.reason})`,
+          });
+          return;
+        }
+        // "recreate": o container morreu (erro/expirado) — segue para criar outro.
+      }
+      if (igMediaId === undefined) {
+        if (!creationId) {
+          creationId = await createContainer(base, creds.igUserId, creds.token, plan, caption);
+          // Grava ANTES do media_publish: se a action morrer depois, a próxima tentativa não duplica.
+          await ctx.runMutation(internal.posts.recordPublishAttempt, { postId, creationId, contentKey });
+        }
+        await waitFor(creationId);
+        igMediaId = await graphPost(base, `${user}/media_publish`, { creation_id: creationId }, creds.token);
+      }
+      await ctx.runMutation(internal.posts.recordPublishAttempt, { postId });
+      await ctx.runMutation(internal.posts.patchInternal, {
+        postId,
+        status: "publicado",
+        publishedAt: Date.now(),
+        publishMode: "instagram",
+        igMediaId: igMediaId ?? undefined,
+      });
+      await ctx.scheduler.runAfter(60 * 60 * 1000, internal.posts.collectMetrics, { postId });
+      const label = plan.kind === "carousel" ? `carrossel de ${plan.imageUrls.length}` : plan.kind === "image" ? "foto" : "Reel";
+      await ctx.runMutation(internal.runs.finish, { runId, status: "ok", detail: `Publicado no Instagram (${label})` });
     } catch (error) {
-      await ctx.runMutation(internal.posts.patchInternal, { postId, status: "agendado" });
-      await ctx.runMutation(internal.runs.finish, { runId, status: "erro", detail: (error as Error).message });
+      const message = (error as Error).message.slice(0, 300);
+      await ctx.runMutation(internal.posts.patchInternal, {
+        postId,
+        status: "agendado",
+        publishBlock: { reason: message, at: Date.now() },
+      });
+      await ctx.runMutation(internal.runs.finish, { runId, status: "erro", detail: message });
     }
   },
 });
@@ -351,6 +760,7 @@ const featuresOf = (p: Doc<"posts">): PostFeatures => ({
   hook: p.hook,
   scheduledFor: p.publishedAt ?? p.scheduledFor,
   takes: p.takes.length,
+  principles: p.principles,
 });
 
 /** Coleta desempenho: Instagram Insights (real) ou simulação determinística rotulada. */
@@ -359,21 +769,34 @@ export const collectMetrics = internalAction({
   handler: async (ctx, { postId }) => {
     const post = await ctx.runQuery(internal.posts.getInternal, { postId });
     if (!post || post.status !== "publicado") return;
-    const token = process.env.IG_ACCESS_TOKEN;
     let metrics: Metrics & { source: "instagram" | "simulado" };
-    if (post.publishMode === "instagram" && post.igMediaId && token) {
-      const res = (await fetch(
-        `https://graph.facebook.com/v23.0/${post.igMediaId}/insights?metric=reach,likes,comments,saved,shares&access_token=${token}`,
-      ).then((r) => r.json())) as { data?: Array<{ name: string; values?: Array<{ value: number }> }> };
-      const get = (n: string) => res.data?.find((d) => d.name === n)?.values?.[0]?.value ?? 0;
+    if (post.publishMode === "instagram") {
+      // Post real nunca recebe número simulado: sem credencial, espera o próximo sync do Analytics.
+      if (!post.igMediaId) return;
+      const { business, rows } = await ctx.runQuery(internal.posts.publishContext, { businessId: post.businessId });
+      const creds = await instagramCreds(rows as Rows, business).catch(() => null);
+      if (!creds) return;
+      let m;
+      try {
+        m = parseMediaInsights(
+          await fetchJson(
+            `${graphBase(creds.token)}/${post.igMediaId}/insights?${new URLSearchParams({ metric: MEDIA_METRICS.join(","), access_token: creds.token })}`,
+            {},
+            20000,
+            "Instagram Insights",
+          ),
+        );
+      } catch {
+        return; // insights ainda indisponíveis (post muito novo): o sync diário do Analytics completa depois
+      }
       metrics = {
         source: "instagram",
-        reach: get("reach"),
-        likes: get("likes"),
-        comments: get("comments"),
-        saves: get("saved"),
-        shares: get("shares"),
-        whatsappClicks: 0,
+        reach: m.reach,
+        likes: m.likes,
+        comments: m.comments,
+        saves: m.saves,
+        shares: m.shares,
+        whatsappClicks: post.metrics?.whatsappClicks ?? 0,
       };
     } else {
       metrics = { source: "simulado", ...simulateMetrics(featuresOf(post as unknown as Doc<"posts">)) };
@@ -383,24 +806,35 @@ export const collectMetrics = internalAction({
 });
 
 /** O que funcionou até agora — alimenta a Nina e aparece no Estúdio. */
-export const learningsFor = query({
-  args: { businessId: v.id("businesses") },
-  handler: async (ctx, { businessId }) => {
-    const posts = await ctx.db
-      .query("posts")
-      .withIndex("by_business", (q) => q.eq("businessId", businessId))
-      .order("desc")
-      .take(60);
-    const measured = posts.filter((p) => p.metrics);
-    const items = learnings(measured.map((p) => ({ ...featuresOf(p), metrics: p.metrics! })));
-    const avgEr = measured.length ? measured.reduce((s, p) => s + engagementRate(p.metrics!), 0) / measured.length : 0;
-    return {
-      items,
-      measured: measured.length,
-      simulated: measured.some((p) => p.metrics!.source === "simulado"),
-      avgEngagement: avgEr,
-      totalReach: measured.reduce((s, p) => s + p.metrics!.reach, 0),
-      whatsappClicks: measured.reduce((s, p) => s + p.metrics!.whatsappClicks, 0),
-    };
-  },
+export async function learningsForData(ctx: QueryCtx, businessId: Id<"businesses">) {
+  const posts = await ctx.db
+    .query("posts")
+    .withIndex("by_business", (q) => q.eq("businessId", businessId))
+    .order("desc")
+    .take(60);
+  const measured = posts.filter((p) => p.metrics);
+  const items = learnings(measured.map((p) => ({ ...featuresOf(p), metrics: p.metrics! })));
+  const avgEr = measured.length ? measured.reduce((s, p) => s + engagementRate(p.metrics!), 0) / measured.length : 0;
+  // Horários que renderam no perfil real (Analytics do Instagram) — mesma regra usada pelo agendamento.
+  const snapshot = await ctx.db
+    .query("socialSnapshots")
+    .withIndex("by_business", (q) => q.eq("businessId", businessId))
+    .order("desc")
+    .first();
+  return {
+    bestHours: preferredHours(snapshot?.byHour),
+    items,
+    measured: measured.length,
+    simulated: measured.some((p) => p.metrics!.source === "simulado"),
+    avgEngagement: avgEr,
+    totalReach: measured.reduce((s, p) => s + p.metrics!.reach, 0),
+    whatsappClicks: measured.reduce((s, p) => s + p.metrics!.whatsappClicks, 0),
+    // Medido de verdade (link rastreado); nunca somado ao whatsappClicks acima, que pode ser simulado.
+    realWhatsappClicks: [...(await linksByPost(ctx, businessId)).values()].reduce((a, b) => a + b.clicks, 0),
+  };
+}
+
+export const learningsFor = tenantQuery({
+  args: {},
+  handler: async (ctx, { businessId }) => learningsForData(ctx, businessId),
 });

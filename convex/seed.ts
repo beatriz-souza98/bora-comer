@@ -1,12 +1,16 @@
 // Seed da demo: o "Bora Comer" é um restaurante FICTÍCIO em Curitiba.
 // Todas as avaliações abaixo são sintéticas (regulamento 6.9: nada de dado pessoal real).
 import { v } from "convex/values";
-import { mutation } from "./_generated/server";
-import { requireAdmin } from "./lib/protect";
+import { internalMutation, mutation, type MutationCtx } from "./_generated/server";
+import { requireOpsToken } from "./lib/protect";
 import type { Id } from "./_generated/dataModel";
 import { DEMO_SLUG } from "./businesses";
 import { pseudonymize } from "./lib/text";
 import { simulateMetrics } from "./lib/learning";
+import { endOfDayBrt, excerptOf, summaryText, verdict } from "./lib/workOrders";
+import { exampleCreators, exampleVisibilityRun } from "./lib/demoExamples";
+import { DEMO_MEDIA, demoMediaPath, stockDescription } from "./lib/demoMedia";
+import { internal } from "./_generated/api";
 
 const DAY = 86400000;
 
@@ -114,43 +118,94 @@ const COMPETITORS = [
   },
 ];
 
-/** Recria o cenário de demo do zero (idempotente). */
+/** Ops: recria o tenant da demo do zero (idempotente). Exige ADMIN_TOKEN (falha fechada sem ele). */
 export const resetDemo = mutation({
   args: { adminToken: v.optional(v.string()) },
   handler: async (ctx, { adminToken }) => {
-    requireAdmin(adminToken);
+    requireOpsToken(adminToken);
+    return seedDemo(ctx);
+  },
+});
+
+/** Mesmo reset pelo terminal: `npx convex run seed:resetDemoOps`. */
+export const resetDemoOps = internalMutation({
+  args: {},
+  handler: async (ctx) => seedDemo(ctx),
+});
+
+/** Tabelas apagadas no reset da demo (todas indexadas por businessId). */
+const DEMO_TABLES = [
+  "competitors",
+  "signals",
+  "insights",
+  "trends",
+  "actions",
+  "posts",
+  "agentRuns",
+  "reports",
+  "knowledge",
+  "creators",
+  "visibilityRuns",
+  "ingestRuns",
+  "reputationSnapshots",
+  "seoChecks",
+  "socialSnapshots",
+  "workOrders",
+  "copilotJobs",
+] as const;
+
+export async function seedDemo(ctx: MutationCtx): Promise<Id<"businesses">> {
+  {
     const existing = await ctx.db
       .query("businesses")
       .withIndex("by_slug", (q) => q.eq("slug", DEMO_SLUG))
       .unique();
     if (existing) {
       const id = existing._id;
-      for (const table of [
-        "competitors",
-        "signals",
-        "insights",
-        "trends",
-        "actions",
-        "posts",
-        "agentRuns",
-        "reports",
-        "knowledge",
-        "creators",
-        "visibilityRuns",
-      ] as const) {
+      // Biblioteca por visitante: o que os convidados subiram sai com o arquivo; a mídia da equipe fica.
+      const media = await ctx.db
+        .query("media")
+        .withIndex("by_business", (q) => q.eq("businessId", id))
+        .collect();
+      for (const m of media.filter((row) => row.uploaderUserId)) {
+        if (m.storageId) await ctx.storage.delete(m.storageId).catch(() => undefined);
+        await ctx.db.delete(m._id);
+      }
+      // JPEGs gerados ao aprovar posts (inclusive os dos convidados) também liberam o storage.
+      const posts = await ctx.db
+        .query("posts")
+        .withIndex("by_business", (q) => q.eq("businessId", id))
+        .collect();
+      for (const p of posts) for (const sid of p.slideImages ?? []) await ctx.storage.delete(sid).catch(() => undefined);
+      for (const table of DEMO_TABLES) {
         const rows = await ctx.db
           .query(table)
           .withIndex("by_business", (q) => q.eq("businessId", id))
           .collect();
         for (const row of rows) await ctx.db.delete(row._id);
       }
-      // A biblioteca de mídia é do dono: preservamos uploads, só limpamos o vínculo dos posts.
-      await ctx.db.delete(id);
+      // Conversas do copiloto dos convidados também saem (são só da demo).
+      const threads = await ctx.db
+        .query("chatThreads")
+        .withIndex("by_business", (q) => q.eq("businessId", id))
+        .collect();
+      for (const t of threads) {
+        const msgs = await ctx.db
+          .query("chatMessages")
+          .withIndex("by_thread", (q) => q.eq("threadId", t._id))
+          .collect();
+        for (const m of msgs) await ctx.db.delete(m._id);
+        await ctx.db.delete(t._id);
+      }
+      // A biblioteca da equipe, as chaves coladas e as memberships dos convidados ficam: o documento do
+      // negócio é reescrito no lugar, então o _id (partição de tudo isso) não muda.
     }
 
     const now = Date.now();
-    const businessId = await ctx.db.insert("businesses", {
+    const fields = {
       slug: DEMO_SLUG,
+      isDemo: true,
+      createdAt: now,
       name: "Bora Comer",
       niche: "hamburgueria artesanal",
       city: "Curitiba, PR",
@@ -162,14 +217,18 @@ export const resetDemo = mutation({
       menuHighlights: ["Smash duplo", "Burger de costela", "Batata rústica", "Milkshake de doce de leite", "Pão brioche da casa"],
       ctas: { whatsapp: "+55 41 99999-0000", ifood: "https://www.ifood.com.br/", instagram: "@boracomer.cwb" },
       goal: "Aumentar pedidos diretos pelo WhatsApp (sem comissão) e subir a nota do iFood para 4,5",
-    });
+    };
+    let businessId: Id<"businesses">;
+    if (existing) {
+      await ctx.db.replace(existing._id, { ...fields, placeId: existing.placeId, autoPublish: existing.autoPublish });
+      businessId = existing._id;
+    } else {
+      businessId = await ctx.db.insert("businesses", fields);
+    }
 
-    // Uploads feitos antes do reset continuam na biblioteca do novo cenário.
-    const orphanMedia = await ctx.db.query("media").collect();
-    for (const m of orphanMedia) if (existing && m.businessId === existing._id) await ctx.db.patch(m._id, { businessId });
-
+    const signalIds = new Map<string, Id<"signals">>();
     for (const r of OWN_REVIEWS) {
-      await ctx.db.insert("signals", {
+      const signalId = await ctx.db.insert("signals", {
         businessId,
         source: r.source,
         kind: r.kind ?? "review",
@@ -178,7 +237,9 @@ export const resetDemo = mutation({
         text: r.text,
         date: now - r.daysAgo * DAY - Math.floor((r.text.length % 10) * 3600000),
         analyzed: false,
+        collectedVia: "seed",
       });
+      signalIds.set(r.text, signalId);
     }
 
     for (const c of COMPETITORS) {
@@ -207,6 +268,7 @@ export const resetDemo = mutation({
           text: r.text,
           date: now - (i + 1) * 4 * DAY,
           analyzed: false,
+          collectedVia: "seed",
         });
       }
     }
@@ -317,6 +379,104 @@ export const resetDemo = mutation({
         createdAt: at,
       });
     }
+    await seedExampleWorkOrder(ctx, businessId, now, signalIds);
+    // Pilares que dependem de chave/medição não abrem vazios na demo: uma medição da Vera e 3 criadores,
+    // ambos rotulados "exemplo". Posts NÃO entram.
+    await ctx.db.insert("visibilityRuns", exampleVisibilityRun(businessId, fields, COMPETITORS, now - DAY));
+    for (const c of exampleCreators(businessId, now)) await ctx.db.insert("creators", c);
+    await seedStockMedia(ctx, businessId, now);
     return businessId;
-  },
-});
+  }
+}
+
+/**
+ * Biblioteca da demo não abre vazia: fotos/vídeos REAIS de banco de imagens aberto (public/demo-media,
+ * créditos no CREDITS.md), rotulados "Banco de imagens (exemplo)". Sem `uploaderUserId` = visíveis a
+ * todos, como a mídia da equipe. Idempotente por `publicPath`: o reset não duplica nem reanalisa (cada
+ * análise custa uma chamada do Gemini); só reagenda o que ficou em erro.
+ */
+async function seedStockMedia(ctx: MutationCtx, businessId: Id<"businesses">, now: number) {
+  const existing = await ctx.db
+    .query("media")
+    .withIndex("by_business", (q) => q.eq("businessId", businessId))
+    .collect();
+  for (const [i, item] of DEMO_MEDIA.entries()) {
+    const publicPath = demoMediaPath(item.file);
+    const row = existing.find((m) => m.publicPath === publicPath && !m.uploaderUserId);
+    if (row) {
+      if (row.status === "erro") {
+        await ctx.db.patch(row._id, { status: "pendente", error: undefined });
+        await ctx.scheduler.runAfter(0, internal.media.analyze, { mediaId: row._id });
+      }
+      continue;
+    }
+    const mediaId = await ctx.db.insert("media", {
+      businessId,
+      publicPath,
+      filename: item.file,
+      contentType: item.contentType,
+      kind: item.kind,
+      durationSec: item.durationSec,
+      status: "pendente",
+      description: stockDescription(item.description),
+      tags: item.tags,
+      dishes: item.dishes,
+      // Ordem estável na biblioteca (lista por createdAt desc): o primeiro do catálogo aparece primeiro.
+      createdAt: now - (i + 1) * 60000,
+    });
+    await ctx.scheduler.runAfter(0, internal.media.analyze, { mediaId });
+  }
+}
+
+/**
+ * OS de exemplo já feita, com o resultado já calculado (rotulado "exemplo"): mostra o ciclo
+ * ação → ordem de serviço → reavaliação sem esperar uma semana. Os números são de exemplo (as
+ * avaliações sintéticas só ganham tema depois que a Lia as analisa), então o resultado fica fixo.
+ */
+async function seedExampleWorkOrder(ctx: MutationCtx, businessId: Id<"businesses">, now: number, signalIds: Map<string, Id<"signals">>) {
+  const createdAt = now - 10 * DAY;
+  const doneAt = now - 8 * DAY;
+  const baseline = { from: createdAt - 30 * DAY, to: createdAt, reviews: 14, mentions: 8, complaints: 6, includesExamples: true };
+  const after = { from: doneAt, to: now, reviews: 9, mentions: 4, complaints: 1 };
+  const v = verdict(baseline, after, "embalagem");
+  const evidenceText = OWN_REVIEWS.find((r) => r.daysAgo === 14 && /embalagem/i.test(r.text))!;
+  const evidenceId = signalIds.get(evidenceText.text);
+  await ctx.db.insert("workOrders", {
+    businessId,
+    number: 1,
+    title: "Trocar a embalagem da batata (chega murcha no delivery)",
+    detail: "Testar embalagem com respiro para a batata rústica e separar o molho em pote fechado.",
+    steps: [
+      { text: "Comprar 1 lote da embalagem com respiro", done: true },
+      { text: "Separar o molho em pote com tampa", done: true },
+      { text: "Avisar a equipe do jantar da mudança", done: true },
+    ],
+    owner: "cozinha",
+    shift: "jantar",
+    dueAt: endOfDayBrt(createdAt + 3 * DAY),
+    theme: "embalagem",
+    evidence: evidenceId
+      ? [{ signalId: evidenceId, source: evidenceText.source, rating: evidenceText.rating, excerpt: excerptOf(evidenceText.text) }]
+      : [],
+    why: "6 de 14 avaliações antes da mudança reclamavam da embalagem (exemplo)",
+    status: "feita",
+    history: [
+      { status: "aberta", at: createdAt },
+      { status: "em_andamento", at: createdAt + DAY },
+      { status: "feita", at: doneAt },
+    ],
+    doneAt,
+    reevaluateDays: 7,
+    baseline,
+    result: {
+      ...after,
+      verdict: v,
+      summary: summaryText("embalagem", baseline, after, v),
+      includesExamples: true,
+      at: now - 1 * DAY,
+    },
+    retries: 0,
+    example: true,
+    createdAt,
+  });
+}

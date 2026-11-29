@@ -1,0 +1,1957 @@
+// Copiloto Boca: chat do dono com function calling (Gemini) sobre os dados do app.
+// Leitura executa direto; escrita só vira proposta (cartão) e executa em confirmAction.
+import { ConvexError, v } from "convex/values";
+import { internal } from "./_generated/api";
+import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
+import type { DataModel, Doc, Id } from "./_generated/dataModel";
+import type { GenericDatabaseReader } from "convex/server";
+import { listActions } from "./actions";
+import { listData as listCompetitors } from "./competitors";
+import { workSavedData } from "./impact";
+import { listData as listInsights } from "./insights";
+import { latestData as instagramLatest } from "./instagram";
+import { integrationStatusList } from "./integrations";
+import { listKnowledge } from "./knowledge";
+import { listData as listCreators } from "./parcerias";
+import { learningsForData, listData as listPosts } from "./posts";
+import { recentData as recentRuns } from "./runs";
+import { listSignals, signalStats } from "./signals";
+import { listData as listTrends } from "./trends";
+import { latestData as veraLatest } from "./vera";
+import { GEMINI_MODEL, GeminiError, geminiJson, hasGemini, isRetryable } from "./lib/gemini";
+import type { ReputationStats } from "./lib/stats";
+import { liftLabel } from "./lib/learning";
+import {
+  annotatePromises,
+  buildFunctionDeclarations,
+  toolPerm,
+  toolsFor,
+  compactJobs,
+  compactRecentWork,
+  dropPhantomProgress,
+  dropPrematureDone,
+  duplicatePostNotice,
+  fixStrayDecimals,
+  formatNumbersForModel,
+  isSensitiveRequest,
+  RECENT_DAYS,
+  recentWorkLine,
+  type RecentWorkInput,
+  fairRatingComparison,
+  followUpSuggestions,
+  MAX_OUTPUT_TOKENS,
+  trimToLastSentence,
+  dropPhantomCardMention,
+  metricSource,
+  parseSse,
+  reviewsNotice,
+  buildSystemPrompt,
+  importanceLabel,
+  compactReviews,
+  isWriteTool,
+  libraryHint,
+  MAX_INPUT_CHARS,
+  MAX_ITERATIONS,
+  paginate,
+  parseArgs,
+  shouldSummarize,
+  stripIds,
+  short,
+  summarizeResult,
+  threadTitle,
+  TOOL_NAMES,
+  windowHistory,
+  wrapUntrusted,
+  type GeminiContent,
+} from "./lib/copilot";
+import { consumeBudget, EMPTY_LIBRARY_MESSAGE, LIBRARY_ANALYZING_MESSAGE, libraryProblem } from "./lib/protect";
+import {
+  authedMutation,
+  docQuery,
+  membershipOf,
+  requireMember,
+  tenantMutation,
+  tenantQuery,
+  type Role,
+  type Tenant,
+  visibleToViewer,
+} from "./lib/tenancy";
+import { insertVisibilityAction, startVisibility } from "./vera";
+import { approvePost, publishPostNow, rejectPost } from "./posts";
+import { moveWorkOrder } from "./workOrders";
+import { libraryRows } from "./media";
+import { ensureLinkForPost } from "./links";
+import { inventedPromises } from "./lib/guards";
+import { inviteMember } from "./team";
+import { hasSecret } from "./ingest/credentials";
+import {
+  ASSIGNABLE_ROLES,
+  can,
+  CAPABILITY_LABEL,
+  deniedMessage,
+  normalizePhone,
+  ROLE_CAPABILITIES,
+  ROLE_INFO,
+  type Role as PermRole,
+} from "./lib/permissions";
+import { profileTextFor } from "./businesses";
+import { markApproved } from "./lib/approve";
+import { accusatoryTerms, planPromises, publicReplyProblem } from "./lib/guards";
+import { diaryFor, insertDiaryEntry } from "./diary";
+import { diarySummary, MAX_DIARY_CHARS, mergeTags } from "./lib/diary";
+
+type ToolCall = NonNullable<Doc<"chatMessages">["toolCalls"]>[number];
+type PendingAction = NonNullable<Doc<"chatMessages">["pendingAction"]>;
+
+// ---------- API pública ----------
+// Conversas são do usuário dentro do negócio: nem outro convidado da demo, nem outro membro, as lê.
+
+export const threads = tenantQuery({
+  args: {},
+  handler: async (ctx, { businessId }) =>
+    ctx.db
+      .query("chatThreads")
+      .withIndex("by_business_user", (q) => q.eq("businessId", businessId).eq("userId", ctx.tenant.userId))
+      .order("desc")
+      .take(30),
+});
+
+export const messages = docQuery(
+  "chatThreads",
+  "threadId",
+)({
+  args: {},
+  handler: async (ctx, { threadId }) => {
+    if (ctx.doc.userId !== ctx.tenant.userId) throw new ConvexError("Conversa não encontrada.");
+    const rows = await ctx.db
+      .query("chatMessages")
+      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .order("desc")
+      .take(80);
+    return rows.reverse().filter((m) => m.role !== "tool");
+  },
+});
+
+export const send = tenantMutation({
+  perm: "copiloto_usar",
+  args: { threadId: v.optional(v.id("chatThreads")), text: v.string() },
+  handler: async (ctx, { businessId, threadId, text }): Promise<{ threadId: Id<"chatThreads">; messageId: Id<"chatMessages"> }> =>
+    startTurn(ctx, { businessId, userId: ctx.tenant.userId, threadId, text }),
+});
+
+/**
+ * Uma pergunta nova na conversa (web ou outro canal, ex.: WhatsApp): cria/continua a conversa DO usuário,
+ * consome o orçamento e agenda `respond`. Quem chama já conferiu a membership (o usuário vem verificado).
+ */
+export async function startTurn(
+  ctx: MutationCtx,
+  args: { businessId: Id<"businesses">; userId: Id<"users">; threadId?: Id<"chatThreads">; text: string; channel?: "whatsapp" },
+): Promise<{ threadId: Id<"chatThreads">; messageId: Id<"chatMessages"> }> {
+  const { businessId, userId, threadId, channel } = args;
+  const clean = args.text.trim();
+  if (!clean) throw new ConvexError("Escreva uma pergunta.");
+  if (clean.length > MAX_INPUT_CHARS) throw new ConvexError(`Mensagem longa demais (máximo de ${MAX_INPUT_CHARS} caracteres).`);
+
+  const now = Date.now();
+  let id = threadId;
+  if (id) {
+    const thread = await ctx.db.get(id);
+    if (!thread || thread.businessId !== businessId || thread.userId !== userId) throw new ConvexError("Conversa não encontrada.");
+    if (await threadBusy(ctx, thread._id, now)) throw new ConvexError("Ainda estou respondendo a última mensagem.");
+    await ctx.db.patch(thread._id, { updatedAt: now });
+  } else {
+    id = await ctx.db.insert("chatThreads", {
+      businessId,
+      userId,
+      title: threadTitle(clean),
+      createdAt: now,
+      updatedAt: now,
+      ...(channel ? { channel } : {}),
+    });
+  }
+  await consumeBudget(ctx, businessId, 1);
+  await ctx.db.insert("chatMessages", { threadId: id, role: "user", content: clean, status: "ok", createdAt: now });
+  const messageId = await ctx.db.insert("chatMessages", {
+    threadId: id,
+    role: "assistant",
+    content: "",
+    status: "gerando",
+    toolCalls: [],
+    createdAt: now + 1,
+  });
+  await ctx.scheduler.runAfter(0, internal.copilot.respond, { messageId });
+  return { threadId: id, messageId };
+}
+
+/**
+ * Uma resposta ainda está sendo gerada nesta conversa? Olha as últimas mensagens (não só a última): o
+ * aviso de um pedido que terminou pode entrar depois do "gerando" e não pode liberar uma resposta paralela.
+ */
+export async function threadBusy(ctx: QueryCtx | MutationCtx, threadId: Id<"chatThreads">, now = Date.now()): Promise<boolean> {
+  const recent = await ctx.db
+    .query("chatMessages")
+    .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+    .order("desc")
+    .take(6);
+  return recent.some((m) => m.status === "gerando" && now - m.createdAt < 120000);
+}
+
+/** Cada ferramenta exige uma capacidade do papel (convex/lib/permissions); conferida na proposta E na confirmação. */
+function toolDenied(role: PermRole, tool: string): string | null {
+  const perm = toolPerm(tool);
+  return can(role, perm) ? null : deniedMessage(role, perm);
+}
+
+/**
+ * O dono confirma (ou recusa) a ação de escrita proposta pelo copiloto. Nunca lança depois de validar:
+ * o resultado (ou o erro) fica gravado no próprio cartão e numa mensagem curta do assistente.
+ */
+export const confirmAction = authedMutation({
+  args: { messageId: v.id("chatMessages"), accept: v.boolean() },
+  handler: async (ctx, { messageId, accept }): Promise<{ ok: boolean; message: string }> => {
+    const msg = await ctx.db.get(messageId);
+    const thread = msg ? await ctx.db.get(msg.threadId) : null;
+    // Mesma resposta para "não existe" e "não é seu": a conversa é do usuário que a abriu.
+    if (!msg || !thread || thread.userId !== ctx.userId) throw new ConvexError("Conversa não encontrada.");
+    const tenant = await requireMember(ctx, thread.businessId);
+    return resolvePendingAction(ctx, { msg, thread, tenant, accept });
+  },
+});
+
+/**
+ * Confirma/recusa a ação pendente de uma mensagem (web e WhatsApp). Quem chama já conferiu que a conversa
+ * é de `tenant.userId` e que a membership vale. Nunca lança depois de validar: o resultado (ou o erro)
+ * fica gravado no próprio cartão e numa mensagem curta do assistente.
+ */
+export async function resolvePendingAction(
+  ctx: MutationCtx,
+  { msg, thread, tenant, accept }: { msg: Doc<"chatMessages">; thread: Doc<"chatThreads">; tenant: Tenant; accept: boolean },
+): Promise<{ ok: boolean; message: string }> {
+  const messageId = msg._id;
+  if (!msg.pendingAction) throw new ConvexError("Não há ação pendente nesta mensagem.");
+  if (msg.status === "gerando") throw new ConvexError("Espere eu terminar de responder para confirmar.");
+  const pending = msg.pendingAction;
+  if (pending.outcome) return { ok: pending.outcome.status !== "erro", message: "Esta ação já foi resolvida." };
+  const calls = msg.toolCalls ?? [];
+  const idx = calls.findIndex((c) => c.name === pending.tool && c.status === "aguardando_confirmacao");
+
+  const finish = async (status: "confirmada" | "recusada" | "erro", message: string, followUp: string) => {
+    const now = Date.now();
+    const toolCalls = calls.map((c, i) => (i === idx ? { ...c, status, resultSummary: short(message, 120) } : c));
+    await ctx.db.patch(messageId, {
+      toolCalls,
+      pendingAction: { ...pending, outcome: { status, message: short(message, 200), at: now } },
+    });
+    // Registro curto na conversa: o histórico (e o modelo, na próxima pergunta) sabe o que aconteceu.
+    await ctx.db.insert("chatMessages", { threadId: thread._id, role: "assistant", content: followUp, status: "ok", createdAt: now });
+    await ctx.db.patch(thread._id, { updatedAt: now });
+  };
+
+  if (!accept) {
+    await finish("recusada", "cancelada pelo dono", "Cancelado.");
+    return { ok: true, message: "Ação cancelada." };
+  }
+  let result: string;
+  try {
+    // Toda falha acontece ANTES da primeira escrita (validação, trava, orçamento): capturar é seguro.
+    const denied = toolDenied(tenant.role, pending.tool);
+    if (denied) throw new ConvexError(denied);
+    result = await executeWrite(ctx, tenant.businessId, tenant.role, pending.tool, parseArgs(pending.args), tenant.userId, thread._id);
+  } catch (error) {
+    const reason = error instanceof ConvexError ? String(error.data) : "Não consegui concluir a ação agora. Tente de novo em instantes.";
+    await finish("erro", reason, `Não deu: ${reason}`);
+    return { ok: false, message: reason };
+  }
+  await finish("confirmada", result, `Feito: ${result}.`);
+  return { ok: true, message: result };
+}
+
+// ---------- Escrita (validação na proposta e execução na confirmação) ----------
+
+const AGENT_FN = {
+  lia: internal.lia.run,
+  theo: internal.theo.run,
+  davi: internal.davi.run,
+  radar: internal.radar.run,
+  maya: internal.maya.plan,
+} as const;
+const AGENT_LABEL: Record<string, string> = {
+  lia: "Lia (escuta)",
+  theo: "Theo (mercado)",
+  davi: "Davi (diagnóstico)",
+  radar: "Radar (tendências)",
+  maya: "Maya (plano)",
+};
+const KNOWLEDGE_LABEL: Record<string, string> = { oferta: "oferta", fato: "fato", nao_fazer: "o que nunca dizer", historia: "história" };
+
+type DbReader = GenericDatabaseReader<DataModel>;
+
+/** Confere a proposta contra o banco e devolve o rótulo construído pelo servidor (nunca texto do modelo). */
+async function describeWrite(
+  db: DbReader,
+  businessId: Id<"businesses">,
+  role: Role,
+  tool: string,
+  args: Record<string, unknown>,
+  userId?: Id<"users">,
+): Promise<{ label: string; args: Record<string, unknown> } | { erro: string; final?: boolean }> {
+  const s = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
+  // Papel conferido na proposta E na confirmação (o modelo nunca escolhe o negócio nem o papel).
+  const denied = toolDenied(role, tool);
+  if (denied) return { erro: denied, final: true };
+  switch (tool) {
+    case "marcar_acao_feita": {
+      const id = db.normalizeId("actions", s("acao_id"));
+      const a = id ? await db.get(id) : null;
+      if (!a || a.businessId !== businessId) return { erro: "ação não encontrada; use um id de plano_da_semana" };
+      if (a.status === "feita") return { erro: "essa ação já está feita" };
+      return { label: `Marcar como feita: “${short(a.title, 120)}”`, args: { acao_id: a._id } };
+    }
+    case "aprovar_resposta": {
+      const id = db.normalizeId("signals", s("avaliacao_id"));
+      const sig = id ? await db.get(id) : null;
+      if (!sig || sig.businessId !== businessId || sig.competitorId)
+        return { erro: "avaliação não encontrada; use um id de buscar_avaliacoes" };
+      const text = (s("texto") || sig.replyDraft || "").slice(0, 1200);
+      if (!text) return { erro: "essa avaliação não tem rascunho; proponha o texto da resposta" };
+      // Trava: resposta pública não promete o que não está nas ofertas nem julga ninguém (sem cartão).
+      const problem = publicReplyProblem(text, await profileTextFor(db, businessId));
+      if (problem) return { erro: problem };
+      return {
+        label: `Aprovar resposta à avaliação ${sig.rating ? `${sig.rating}★ ` : ""}do ${sig.source}: “${short(sig.text, 90)}”\n\nResposta: ${text}`,
+        args: { avaliacao_id: sig._id, texto: text },
+      };
+    }
+    case "criar_rascunho_post": {
+      const media = (
+        await db
+          .query("media")
+          .withIndex("by_business", (q) => q.eq("businessId", businessId))
+          .collect()
+      ).filter((m) => visibleToViewer(m.uploaderUserId, userId));
+      const problem = libraryProblem({ total: media.length, ready: media.filter((m) => m.status === "pronto").length });
+      if (problem) return { erro: problem, final: true };
+      const out: Record<string, unknown> = {};
+      let label = "Pedir à Nina um roteiro de post com a sua mídia real (custa 2 unidades do orçamento da demo)";
+      if (s("tendencia_id")) {
+        const id = db.normalizeId("trends", s("tendencia_id"));
+        const t = id ? await db.get(id) : null;
+        if (!t || t.businessId !== businessId) return { erro: "tendência não encontrada; use um id de tendencias" };
+        out.tendencia_id = t._id;
+        label += ` a partir da tendência “${short(t.label, 80)}”`;
+      } else if (s("insight_id")) {
+        const id = db.normalizeId("insights", s("insight_id"));
+        const i = id ? await db.get(id) : null;
+        if (!i || i.businessId !== businessId) return { erro: "insight não encontrado; use um id de insights" };
+        out.insight_id = i._id;
+        label += ` a partir do insight “${short(i.title, 80)}”`;
+      }
+      // Assunto que o dono pediu (vira o brief da Nina): sem ele, o pedido "genérico" de hoje vira repetição.
+      const tema = s("tema").replace(/\s+/g, " ").slice(0, 200);
+      if (tema) {
+        out.tema = tema;
+        label += `: “${tema}”`;
+      }
+      // Já feito: roteiro da mesma tendência/insight nos últimos dias não vira outro cartão.
+      const recentPosts = await db
+        .query("posts")
+        .withIndex("by_business", (q) => q.eq("businessId", businessId).gte("createdAt", Date.now() - RECENT_DAYS * 86400000))
+        .take(60);
+      const dup = duplicatePostNotice(
+        recentPosts
+          .filter((p) => !p.createdByUserId || p.createdByUserId === userId)
+          // Histórico de demonstração (seed, sem takes) não é roteiro da Nina.
+          .map((p) => ({ ...p, history: p.takes.length === 0 })),
+        { trendId: out.tendencia_id as string | undefined, insightId: out.insight_id as string | undefined, tema },
+      );
+      // Final: o aviso é a resposta ao dono (o modelo não improvisa "a Nina está finalizando").
+      if (dup) return { erro: dup, final: true };
+      return { label, args: out };
+    }
+    case "registrar_no_diario": {
+      const texto = s("texto").replace(/\s+/g, " ").slice(0, MAX_DIARY_CHARS);
+      if (!texto) return { erro: "texto vazio: anote só o que o dono contou" };
+      return { label: `Anotar no diário de hoje: “${texto}”`, args: { texto } };
+    }
+    case "rodar_agente": {
+      const agente = s("agente");
+      if (!(agente in AGENT_FN)) return { erro: "agente inválido (lia, theo, davi, radar ou maya)" };
+      return { label: `Rodar agora: ${AGENT_LABEL[agente]}`, args: { agente } };
+    }
+    case "adicionar_conhecimento": {
+      const tipo = s("tipo");
+      const texto = s("texto").slice(0, 240);
+      if (!(tipo in KNOWLEDGE_LABEL)) return { erro: "tipo inválido (oferta, fato, nao_fazer, historia)" };
+      if (!texto) return { erro: "texto vazio" };
+      return { label: `Adicionar à base de conhecimento (${KNOWLEDGE_LABEL[tipo]}): “${texto}”`, args: { tipo, texto } };
+    }
+    case "adicionar_ao_plano": {
+      const id = db.normalizeId("visibilityRuns", s("medicao_id"));
+      const run = id ? await db.get(id) : null;
+      const indice = Number(args.indice);
+      const rec = run?.recommendations?.[indice];
+      if (!run || run.businessId !== businessId || !rec)
+        return { erro: "recomendação não encontrada; use medicao_id e indice de visibilidade_ia" };
+      if (rec.addedToPlan) return { erro: "essa recomendação já está no plano" };
+      const kind = rec.owner === "nina" ? "conteudo" : rec.owner === "lia" ? "reputacao" : "operacional";
+      const promises = planPromises({ kind, title: rec.title, detail: rec.detail }, await profileTextFor(db, businessId));
+      if (promises.length)
+        return {
+          erro: `a recomendação promete ${promises.join(", ")}, que não está nas ofertas cadastradas; sugira cadastrar a oferta em Negócio antes`,
+        };
+      const tone = accusatoryTerms(`${rec.title} ${rec.detail}`);
+      if (tone.length) return { erro: `a recomendação tem tom acusatório (${tone.join(", ")}); não dá para colocar no plano assim` };
+      return { label: `Colocar no plano da semana: “${short(rec.title, 120)}”`, args: { medicao_id: run._id, indice } };
+    }
+    case "aprovar_post":
+    case "publicar_agora":
+    case "rejeitar_post":
+    case "editar_legenda":
+    case "reagendar_post":
+    case "gerar_link_whatsapp": {
+      const pid = db.normalizeId("posts", s("post_id"));
+      const p = pid ? await db.get(pid) : null;
+      if (!p || p.businessId !== businessId || !visibleToViewer(p.createdByUserId, userId))
+        return { erro: "post não encontrado; use um id de posts_e_metricas" };
+      const title = `“${short(p.title, 90)}”`;
+      const reelNotReady = p.format === "reel" && (p.render.status !== "pronto" || !p.render.url);
+      if (tool === "aprovar_post") {
+        if (p.status !== "aprovacao") return { erro: `esse post não está aguardando aprovação (status: ${p.status})` };
+        if (reelNotReady) return { erro: "o vídeo do Reel ainda não foi gerado: abra o Estúdio e clique em Gerar vídeo antes de aprovar" };
+        return { label: `Aprovar e agendar ${title} (${whenBr(p.scheduledFor)})`, args: { post_id: p._id } };
+      }
+      if (tool === "publicar_agora") {
+        if (p.status !== "agendado") return { erro: "só dá para publicar agora um post já aprovado (agendado)" };
+        if (reelNotReady) return { erro: "o vídeo do Reel ainda não foi gerado: gere no Estúdio primeiro" };
+        return { label: `Publicar agora no Instagram: ${title}`, args: { post_id: p._id } };
+      }
+      if (tool === "rejeitar_post") {
+        if (p.status !== "aprovacao" && p.status !== "agendado") return { erro: "esse post não está na fila" };
+        return { label: `Rejeitar o post ${title}`, args: { post_id: p._id } };
+      }
+      if (p.status === "publicado" || p.status === "rejeitado") return { erro: "esse post já saiu da fila" };
+      if (tool === "editar_legenda") {
+        const legenda = s("legenda").slice(0, 2200);
+        if (legenda.length < 10) return { erro: "escreva a legenda completa" };
+        const promises = inventedPromises(legenda, await profileTextFor(db, businessId));
+        if (promises.length) return { erro: `a legenda promete ${promises.join(", ")}, que não está nas ofertas cadastradas` };
+        return { label: `Trocar a legenda de ${title}`, args: { post_id: p._id, legenda } };
+      }
+      if (tool === "reagendar_post") {
+        const q = s("quando");
+        const at = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(q) ? Date.parse(`${q}:00-03:00`) : NaN;
+        if (!Number.isFinite(at)) return { erro: "use o formato AAAA-MM-DDTHH:MM (horário de Brasília)" };
+        if (at < Date.now() + 5 * 60000 || at > Date.now() + 60 * 86400000)
+          return { erro: "escolha um horário entre daqui a 5 minutos e os próximos 60 dias" };
+        return { label: `Reagendar ${title} para ${whenBr(at)}`, args: { post_id: p._id, quando: at } };
+      }
+      return { label: `Criar o link rastreado de WhatsApp de ${title}`, args: { post_id: p._id } };
+    }
+    case "mover_ordem_servico": {
+      const id = db.normalizeId("workOrders", s("os_id"));
+      const wo = id ? await db.get(id) : null;
+      if (!wo || wo.businessId !== businessId) return { erro: "ordem de serviço não encontrada; use um id de ordens_de_servico" };
+      const to = s("status");
+      if (!["aberta", "em_andamento", "feita", "verificada"].includes(to)) return { erro: "status inválido" };
+      if (wo.status === to) return { erro: `a OS já está como ${to}` };
+      return {
+        label: `Mover a OS #${wo.number} “${short(wo.title, 80)}” para ${to.replace("_", " ")}`,
+        args: { os_id: wo._id, status: to },
+      };
+    }
+    case "coletar_avaliacoes": {
+      const fonte = s("fonte");
+      const cred = fonte.startsWith("apify") ? "apify" : fonte;
+      if (!["google_places", "instagram", "apify"].includes(cred)) return { erro: "fonte inválida" };
+      const business = await db.get(businessId);
+      const rows = await db
+        .query("integrations")
+        .withIndex("by_business", (q) => q.eq("businessId", businessId))
+        .collect();
+      if (!business || !hasSecret(rows, cred as "google_places" | "instagram" | "apify", business))
+        return { erro: "essa fonte não está conectada; conecte em Negócio → Integrações" };
+      return { label: `Buscar avaliações agora (${fonte.replace(/_/g, " ")})`, args: { fonte } };
+    }
+    case "medir_visibilidade_ia":
+      return { label: "Medir de novo se o negócio aparece nas respostas das IAs (Vera)", args: {} };
+    case "dispensar_tendencia": {
+      const id = db.normalizeId("trends", s("tendencia_id"));
+      const t = id ? await db.get(id) : null;
+      if (!t || t.businessId !== businessId) return { erro: "tendência não encontrada; use um id de tendencias" };
+      if (t.status === "descartada") return { erro: "essa tendência já foi descartada" };
+      return { label: `Tirar do radar a tendência “${short(t.label, 90)}”`, args: { tendencia_id: t._id } };
+    }
+    case "convidar_pessoa": {
+      const email = s("email").toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { erro: "e-mail inválido" };
+      const papel = s("papel") as PermRole;
+      if (!ASSIGNABLE_ROLES.includes(papel)) return { erro: "papel inválido" };
+      const raw = s("whatsapp");
+      const phone = raw ? normalizePhone(raw) : null;
+      if (raw && !phone) return { erro: "WhatsApp inválido (use DDD + número)" };
+      return {
+        label: `Convidar ${email} como ${ROLE_INFO[papel].label}${phone ? " (com WhatsApp)" : ""}`,
+        args: { email, papel, ...(phone ? { whatsapp: phone } : {}) },
+      };
+    }
+    default:
+      return { erro: "ferramenta desconhecida" };
+  }
+}
+
+const whenBr = (ms: number) =>
+  new Date(ms).toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+async function executeWrite(
+  ctx: MutationCtx,
+  businessId: Id<"businesses">,
+  role: Role,
+  tool: string,
+  raw: Record<string, unknown>,
+  userId: Id<"users">,
+  threadId: Id<"chatThreads">,
+): Promise<string> {
+  // Trabalho assíncrono: ligado à conversa que pediu (o resultado ou a falha volta como mensagem).
+  const job = (label: string, jobArgs: Record<string, unknown>) =>
+    startJob(ctx, { businessId, userId, threadId, tool, args: jobArgs, label });
+  // Revalida (ids do mesmo negócio, papel, estado): o estado pode ter mudado entre a proposta e o clique.
+  const checked = await describeWrite(ctx.db, businessId, role, tool, raw, userId);
+  if ("erro" in checked) throw new ConvexError(checked.erro);
+  const args = checked.args;
+  switch (tool) {
+    case "marcar_acao_feita": {
+      // Igual a actions.toggle: conclui a ação e marca todos os passos do checklist.
+      const a = (await ctx.db.get(args.acao_id as Id<"actions">))!;
+      await ctx.db.patch(a._id, {
+        status: "feita",
+        completedAt: Date.now(),
+        steps: a.steps ? a.steps.map((st) => ({ ...st, done: true })) : a.steps,
+      });
+      return "ação marcada como feita";
+    }
+    case "aprovar_resposta":
+      // Na demo a resposta é registrada; em produção vai pela Business Profile API / iFood Merchant API.
+      // Mesmo caminho da Escuta: guarda o estado anterior, quem aprovou (SLA) e fecha o alerta do sinal.
+      await markApproved(ctx, (await ctx.db.get(args.avaliacao_id as Id<"signals">))!, args.texto as string, userId);
+      return "resposta aprovada";
+    case "criar_rascunho_post":
+      await consumeBudget(ctx, businessId, 2);
+      await job(args.tema ? `roteiro da Nina: “${short(args.tema, 80)}”` : "roteiro da Nina", args);
+      return "a Nina começou o roteiro; eu aviso aqui quando ficar pronto (costuma levar menos de um minuto)";
+    case "rodar_agente": {
+      const agente = args.agente as keyof typeof AGENT_FN;
+      const recent = await ctx.db
+        .query("agentRuns")
+        .withIndex("by_business", (q) => q.eq("businessId", businessId))
+        .order("desc")
+        .take(40);
+      if (recent.some((r) => r.agent === agente && r.status === "rodando")) throw new ConvexError("esse agente já está trabalhando");
+      await consumeBudget(ctx, businessId, 2);
+      await job(AGENT_LABEL[agente], args);
+      return `${AGENT_LABEL[agente]} começou a trabalhar; eu aviso aqui quando terminar`;
+    }
+    case "adicionar_conhecimento": {
+      const count = (
+        await ctx.db
+          .query("knowledge")
+          .withIndex("by_business", (q) => q.eq("businessId", businessId))
+          .collect()
+      ).length;
+      if (count >= 40) throw new ConvexError("limite de 40 itens na base de conhecimento");
+      await ctx.db.insert("knowledge", {
+        businessId,
+        kind: args.tipo as Doc<"knowledge">["kind"],
+        text: args.texto as string,
+        createdAt: Date.now(),
+      });
+      return "item adicionado à base de conhecimento";
+    }
+    case "adicionar_ao_plano": {
+      const run = (await ctx.db.get(args.medicao_id as Id<"visibilityRuns">))!;
+      await insertVisibilityAction(ctx, run, args.indice as number);
+      return "recomendação adicionada ao plano da semana";
+    }
+    case "registrar_no_diario": {
+      if (!userId) throw new ConvexError("entre na sua conta para anotar no diário");
+      await insertDiaryEntry(ctx, { businessId, userId, text: args.texto as string, kind: "texto" });
+      return "anotado no diário de hoje; a Nina e a Maya usam isso nos próximos posts e no plano";
+    }
+    case "aprovar_post": {
+      const { scheduledFor } = await approvePost(ctx, (await ctx.db.get(args.post_id as Id<"posts">))!);
+      return `post aprovado e agendado para ${whenBr(scheduledFor)}`;
+    }
+    case "publicar_agora":
+      await publishPostNow(ctx, (await ctx.db.get(args.post_id as Id<"posts">))!);
+      return "publicação enviada ao Instagram; o resultado aparece no Estúdio em instantes";
+    case "rejeitar_post":
+      await rejectPost(ctx, (await ctx.db.get(args.post_id as Id<"posts">))!);
+      return "post rejeitado";
+    case "editar_legenda":
+      await ctx.db.patch(args.post_id as Id<"posts">, { caption: args.legenda as string });
+      return "legenda trocada";
+    case "reagendar_post": {
+      const id = args.post_id as Id<"posts">;
+      const post = (await ctx.db.get(id))!;
+      await ctx.db.patch(id, { scheduledFor: args.quando as number, publishBlock: undefined });
+      // Agendado: novo disparo no horário novo (o antigo, se vier antes, vê o horário mudado e não publica).
+      if (post.status === "agendado") await ctx.scheduler.runAt(args.quando as number, internal.posts.publish, { postId: id });
+      return `post reagendado para ${whenBr(args.quando as number)}`;
+    }
+    case "gerar_link_whatsapp": {
+      const business = (await ctx.db.get(businessId))!;
+      if (!userId) throw new ConvexError("entre na sua conta para criar o link");
+      const link = await ensureLinkForPost(ctx, { business, userId }, (await ctx.db.get(args.post_id as Id<"posts">))!);
+      const site = (process.env.SITE_URL ?? "").replace(/\/+$/, "");
+      return `link rastreado pronto: ${site}/r/${link.code}`;
+    }
+    case "mover_ordem_servico": {
+      const business = (await ctx.db.get(businessId))!;
+      if (!userId) throw new ConvexError("entre na sua conta para mexer nas ordens de serviço");
+      const wo = (await ctx.db.get(args.os_id as Id<"workOrders">))!;
+      await moveWorkOrder(ctx, { role, userId, business }, wo, args.status as Doc<"workOrders">["status"], true);
+      return `OS #${wo.number} agora está ${String(args.status).replace("_", " ")}`;
+    }
+    case "coletar_avaliacoes":
+      await job(`coleta de avaliações (${String(args.fonte).replace(/_/g, " ")})`, args);
+      return "a Lia começou a coletar; eu aviso aqui quando terminar";
+    case "medir_visibilidade_ia": {
+      // A Vera roda pelo job (não se agenda sozinha) para o resultado voltar a esta conversa.
+      const visibilityRunId = await startVisibility(ctx, businessId, { schedule: false });
+      await job("medição da Vera (visibilidade em IA)", { visibilityRunId });
+      return "a Vera começou a medir; leva uns minutos e eu aviso aqui quando terminar";
+    }
+    case "dispensar_tendencia":
+      await ctx.db.patch(args.tendencia_id as Id<"trends">, { status: "descartada", dismissedByUser: true });
+      return "tendência tirada do radar";
+    case "convidar_pessoa": {
+      const business = (await ctx.db.get(businessId))!;
+      if (!userId) throw new ConvexError("entre na sua conta para convidar");
+      const res = await inviteMember(
+        ctx,
+        { businessId, userId, business },
+        { email: args.email as string, role: args.papel as PermRole, phone: args.whatsapp as string | undefined },
+      );
+      return res.status === "convidado"
+        ? `convite criado; ${String(args.email)} entra pelo link mágico com esse e-mail`
+        : res.status === "adicionado"
+          ? "pessoa adicionada à equipe"
+          : "papel atualizado";
+    }
+    default:
+      throw new ConvexError("ferramenta desconhecida");
+  }
+}
+
+// ---------- Trabalho assíncrono do copiloto (jobs) ----------
+// A confirmação só agenda; quando a Nina/o agente/a coleta termina (ou falha), o resultado volta como
+// mensagem do assistente NA conversa que pediu — no WhatsApp, com a prévia do post e os botões.
+
+/** Tempo depois do qual um job "rodando" é dado como perdido (action morta): o teto de uma action é 10 min. */
+export const JOB_STALE_MS = 15 * 60 * 1000;
+
+const AGENT_OF_TOOL: Record<string, (args: Record<string, unknown>) => string> = {
+  rodar_agente: (a) => String(a.agente),
+  coletar_avaliacoes: () => "lia",
+  medir_visibilidade_ia: () => "vera",
+};
+const WHO: Record<string, string> = {
+  nina: "A Nina",
+  lia: "A Lia",
+  theo: "O Theo",
+  davi: "O Davi",
+  radar: "O Radar",
+  maya: "A Maya",
+  vera: "A Vera",
+};
+
+async function startJob(
+  ctx: MutationCtx,
+  job: {
+    businessId: Id<"businesses">;
+    userId: Id<"users">;
+    threadId: Id<"chatThreads">;
+    tool: string;
+    args: Record<string, unknown>;
+    label: string;
+  },
+): Promise<Id<"copilotJobs">> {
+  const jobId = await ctx.db.insert("copilotJobs", {
+    businessId: job.businessId,
+    userId: job.userId,
+    threadId: job.threadId,
+    tool: job.tool,
+    args: JSON.stringify(job.args),
+    label: job.label,
+    status: "rodando",
+    createdAt: Date.now(),
+  });
+  await ctx.scheduler.runAfter(0, internal.copilot.runJob, { jobId });
+  return jobId;
+}
+
+export const jobById = internalQuery({
+  args: { jobId: v.id("copilotJobs") },
+  handler: async (ctx, { jobId }) => ctx.db.get(jobId),
+});
+
+export const runJob = internalAction({
+  args: { jobId: v.id("copilotJobs") },
+  handler: async (ctx, { jobId }): Promise<void> => {
+    const job = await ctx.runQuery(internal.copilot.jobById, { jobId });
+    if (!job || job.status !== "rodando") return;
+    const { businessId, userId } = job;
+    const args = parseArgs(job.args);
+    let postId: Id<"posts"> | undefined;
+    try {
+      switch (job.tool) {
+        case "criar_rascunho_post":
+          postId = await ctx.runAction(internal.nina.generate, {
+            businessId,
+            trendId: (args.tendencia_id as Id<"trends">) || undefined,
+            insightId: (args.insight_id as Id<"insights">) || undefined,
+            brief: (args.tema as string) || undefined,
+            userId,
+          });
+          break;
+        case "rodar_agente": {
+          const agente = String(args.agente);
+          // A Maya lê o diário de hoje de quem pediu.
+          if (agente === "maya") await ctx.runAction(internal.maya.plan, { businessId, userId });
+          else if (agente === "lia") await ctx.runAction(internal.lia.run, { businessId });
+          else if (agente === "theo") await ctx.runAction(internal.theo.run, { businessId });
+          else if (agente === "davi") await ctx.runAction(internal.davi.run, { businessId });
+          else if (agente === "radar") await ctx.runAction(internal.radar.run, { businessId });
+          else throw new ConvexError("agente inválido");
+          break;
+        }
+        case "coletar_avaliacoes":
+          await ctx.runAction(internal.ingest.sync.syncProvider, {
+            businessId,
+            provider: args.fonte as "google_places" | "instagram" | "apify_google_maps" | "apify_reclameaqui" | "apify_ifood",
+          });
+          break;
+        case "medir_visibilidade_ia":
+          await ctx.runAction(internal.vera.run, { businessId, visibilityRunId: args.visibilityRunId as Id<"visibilityRuns"> });
+          break;
+        default:
+          throw new ConvexError("pedido desconhecido");
+      }
+    } catch (error) {
+      // ConvexError já vem em linguagem de dono (biblioteca vazia, orçamento, trava); o resto vira genérico.
+      await ctx.runMutation(internal.copilot.finishJob, {
+        jobId,
+        ok: false,
+        ...(error instanceof ConvexError ? { error: String(error.data) } : {}),
+      });
+      return;
+    }
+    await ctx.runMutation(internal.copilot.finishJob, { jobId, ok: true, ...(postId ? { postId } : {}) });
+  },
+});
+
+export const finishJob = internalMutation({
+  args: { jobId: v.id("copilotJobs"), ok: v.boolean(), postId: v.optional(v.id("posts")), error: v.optional(v.string()) },
+  handler: async (ctx, args) => finishJobDoc(ctx, args),
+});
+
+/** Fecha o job (uma vez só) e manda o resultado para a conversa que pediu. Usado também pelo vigia. */
+export async function finishJobDoc(
+  ctx: MutationCtx,
+  { jobId, ok, postId, error }: { jobId: Id<"copilotJobs">; ok: boolean; postId?: Id<"posts">; error?: string },
+): Promise<void> {
+  const job = await ctx.db.get(jobId);
+  if (!job || job.status !== "rodando") return;
+  const thread = await ctx.db.get(job.threadId);
+  const channel = thread?.channel ?? "web";
+  const args = parseArgs(job.args);
+  // Agentes gravam a própria execução: é ela que diz se deu certo (alguns marcam erro sem lançar).
+  const agent = AGENT_OF_TOOL[job.tool]?.(args);
+  const run = agent
+    ? (
+        await ctx.db
+          .query("agentRuns")
+          .withIndex("by_business", (q) => q.eq("businessId", job.businessId))
+          .order("desc")
+          .take(30)
+      ).find((r) => r.agent === agent && r.startedAt >= job.createdAt - 1000)
+    : undefined;
+  const failed = !ok || run?.status === "erro";
+  const post = !failed && postId ? await ctx.db.get(postId) : null;
+  const content = failed
+    ? jobFailureText(job.tool, agent, error ?? (run?.status === "erro" ? run.detail : undefined), channel)
+    : jobSuccessText(job, agent, run?.detail, post, channel);
+  const now = Date.now();
+  await ctx.db.patch(job._id, {
+    status: failed ? "erro" : "ok",
+    result: short(content, 300),
+    finishedAt: now,
+    ...(post ? { postId: post._id } : {}),
+  });
+  if (!thread) return;
+  const messageId = await ctx.db.insert("chatMessages", { threadId: thread._id, role: "assistant", content, status: "ok", createdAt: now });
+  await ctx.db.patch(thread._id, { updatedAt: now });
+  // A entrega do WhatsApp só dispara sozinha na transição gerando→ok: aqui é explícita (texto e depois a prévia).
+  if (channel === "whatsapp")
+    await ctx.scheduler.runAfter(0, internal.whatsapp.deliverReply, { messageId, ...(post ? { previewPostId: post._id } : {}) });
+}
+
+function jobSuccessText(
+  job: Doc<"copilotJobs">,
+  agent: string | undefined,
+  detail: string | undefined,
+  post: Doc<"posts"> | null,
+  channel: string,
+): string {
+  if (job.tool === "criar_rascunho_post") {
+    if (!post) return "A Nina terminou o roteiro: está na fila de aprovação do Estúdio.";
+    const whatsapp = channel === "whatsapp";
+    const notes: string[] = [];
+    if (/roteiro base/i.test(post.rationale))
+      notes.push("A IA estava fora do ar, então é um roteiro base: revise o texto antes de aprovar.");
+    else if (post.rationale.startsWith("⚠️ Revise")) notes.push("Ela deixou um alerta para você revisar o texto antes de aprovar.");
+    if (post.format === "reel" && !whatsapp) notes.push("É um Reel: gere o vídeo no Estúdio antes de aprovar.");
+    return [
+      `A Nina terminou: **“${short(post.title, 90)}”** está na fila de aprovação${whatsapp ? ". Mando a prévia aqui embaixo." : " no Estúdio."}`,
+      ...notes,
+    ].join(" ");
+  }
+  const who = WHO[agent ?? ""] ?? "O agente";
+  const what = detail ? `: ${short(detail, 200).replace(/[.!]+$/, "")}.` : ".";
+  return `${who} terminou${what}`;
+}
+
+/** Erro técnico (HTTP, chave, stack) não vai para o dono; mensagem de trava/orçamento/biblioteca vai. */
+function ownerReason(detail: string | undefined): string | null {
+  const d = (detail ?? "").trim();
+  if (!d || /https?:|\bHTTP\b|\b[45]\d\d\b|fetch|json|undefined|null|timeout|ECONN|stack|api[_ ]?key|token|Error\b/i.test(d)) return null;
+  return d;
+}
+
+function jobFailureText(tool: string, agent: string | undefined, detail: string | undefined, channel: string): string {
+  const reason = ownerReason(detail);
+  const retry = "Deu um erro do meu lado. Pode pedir de novo daqui a pouco.";
+  if (tool === "criar_rascunho_post") return `A Nina não conseguiu montar o post. ${reason ? libraryHint(reason, channel) : retry}`;
+  const who = WHO[agent ?? ""] ?? "O agente";
+  return `${who} não conseguiu terminar. ${reason ? reason.replace(/([^.!?])$/, "$1.") : retry}`;
+}
+
+// ---------- Internos do loop ----------
+
+export const loadContext = internalQuery({
+  args: { messageId: v.id("chatMessages") },
+  handler: async (ctx, { messageId }) => {
+    const msg = await ctx.db.get(messageId);
+    if (!msg) return null;
+    const thread = await ctx.db.get(msg.threadId);
+    if (!thread?.userId) return null;
+    // A resposta roda agendada (sem identidade): o papel vem da membership de quem abriu a conversa.
+    const tenant = await membershipOf(ctx, thread.userId, thread.businessId);
+    if (!tenant) return null;
+    const business = tenant.business;
+    const history = (
+      await ctx.db
+        .query("chatMessages")
+        .withIndex("by_thread", (q) => q.eq("threadId", thread._id))
+        .order("desc")
+        .take(40)
+    )
+      .reverse()
+      .filter((m) => m._id !== messageId && m.createdAt <= msg.createdAt)
+      .map((m) => ({ role: m.role, content: m.content, status: m.status }));
+    const userTurns = (
+      await ctx.db
+        .query("chatMessages")
+        .withIndex("by_thread", (q) => q.eq("threadId", thread._id))
+        .collect()
+    ).filter((m) => m.role === "user").length;
+    return {
+      threadId: thread._id,
+      summary: thread.summary,
+      businessId: business._id,
+      role: tenant.role,
+      userId: thread.userId,
+      channel: thread.channel ?? "web",
+      business: { name: business.name, niche: business.niche, neighborhood: business.neighborhood, city: business.city },
+      profileText: await profileTextFor(ctx.db, business._id),
+      competitorNames: (
+        await ctx.db
+          .query("competitors")
+          .withIndex("by_business", (q) => q.eq("businessId", business._id))
+          .take(50)
+      ).map((c) => c.name),
+      history,
+      userTurns,
+      // Contexto curto no sistema: o que já foi feito (evita propor de novo) e o diário de hoje.
+      recentWork: recentWorkLine(await recentWorkData(ctx, business._id, thread.userId)),
+      diary: diarySummary(mergeTags(await diaryFor(ctx, business._id, { userId: thread.userId, role: tenant.role }))),
+      // Há pedido de quem conversa rodando? Sem isso, "está trabalhando… te aviso" é invenção (dropPhantomProgress).
+      runningJobs: (
+        await ctx.db
+          .query("copilotJobs")
+          .withIndex("by_business", (q) => q.eq("businessId", business._id).gte("createdAt", Date.now() - JOB_STALE_MS))
+          .collect()
+      ).filter((j) => j.userId === thread.userId && j.status === "rodando").length,
+      // Agente rodando por fora do copiloto (botão Criar post, cron, outro membro): aí "a Nina está preparando" é verdade.
+      runningAgents: (
+        await ctx.db
+          .query("agentRuns")
+          .withIndex("by_business", (q) => q.eq("businessId", business._id))
+          .order("desc")
+          .take(30)
+      ).filter((r) => r.status === "rodando" && r.startedAt > Date.now() - 12 * 60000).length,
+    };
+  },
+});
+
+/** Últimos 7 dias: ações concluídas, OS, roteiros da Nina (visíveis para quem pergunta) e respostas aprovadas. */
+async function recentWorkData(ctx: QueryCtx, businessId: Id<"businesses">, viewer: Id<"users">): Promise<RecentWorkInput> {
+  const since = Date.now() - RECENT_DAYS * 86400000;
+  const [actions, workOrders, posts, signals] = await Promise.all([
+    ctx.db
+      .query("actions")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId))
+      .collect(),
+    ctx.db
+      .query("workOrders")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId))
+      .order("desc")
+      .take(20),
+    ctx.db
+      .query("posts")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId).gte("createdAt", since))
+      .order("desc")
+      .take(30),
+    ctx.db
+      .query("signals")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId))
+      .order("desc")
+      .take(400),
+  ]);
+  // Só roteiros da Nina visíveis para quem pergunta (o histórico de demonstração do seed não tem takes).
+  const visiblePosts = posts.filter((p) => (!p.createdByUserId || p.createdByUserId === viewer) && p.takes.length > 0);
+  const labels = async (p: Doc<"posts">) => ({
+    trendLabel: p.trendId ? ((await ctx.db.get(p.trendId))?.label ?? null) : null,
+    insightTitle: p.insightId ? ((await ctx.db.get(p.insightId))?.title ?? null) : null,
+  });
+  return {
+    actionsDone: actions
+      .filter((a) => a.status === "feita" && (a.completedAt ?? a.createdAt) >= since)
+      .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+      .map((a) => ({ title: a.title, completedAt: a.completedAt })),
+    workOrders: workOrders
+      .filter((w) => w.status !== "verificada" || (w.result?.at ?? w.createdAt) >= since)
+      .map((w) => ({ number: w.number, title: w.title, status: w.status, dueAt: w.dueAt, verdict: w.result?.verdict, example: w.example })),
+    posts: await Promise.all(
+      visiblePosts.map(async (p) => ({
+        _id: p._id,
+        title: p.title,
+        status: p.status,
+        createdAt: p.createdAt,
+        usedDiary: p.usedDiary,
+        ...(await labels(p)),
+      })),
+    ),
+    repliesApproved: signals.filter((x) => x.replyStatus === "aprovada" && (x.approvedAt ?? 0) >= since).length,
+  };
+}
+
+/** Pedidos do copiloto de quem conversa (últimas 48 h, web e WhatsApp) e agentes rodando agora no negócio. */
+async function jobsData(ctx: QueryCtx, businessId: Id<"businesses">, viewer: Id<"users">) {
+  const jobs = (
+    await ctx.db
+      .query("copilotJobs")
+      .withIndex("by_business", (q) => q.eq("businessId", businessId).gte("createdAt", Date.now() - 48 * 3600000))
+      .order("desc")
+      .take(40)
+  ).filter((j) => j.userId === viewer);
+  const runs = await ctx.db
+    .query("agentRuns")
+    .withIndex("by_business", (q) => q.eq("businessId", businessId))
+    .order("desc")
+    .take(30);
+  return {
+    jobs: await Promise.all(
+      jobs.map(async (j) => {
+        const post = j.postId ? await ctx.db.get(j.postId) : null;
+        return { ...j, post: post ? { title: post.title, status: post.status } : null };
+      }),
+    ),
+    runningAgents: [...new Set(runs.filter((r) => r.status === "rodando").map((r) => r.agent))],
+  };
+}
+
+/** Proposta de escrita: o negócio e o papel vêm da conversa verificada, nunca dos argumentos do modelo. */
+export const proposeWrite = internalQuery({
+  args: { threadId: v.id("chatThreads"), tool: v.string(), args: v.string() },
+  handler: async (ctx, { threadId, tool, args }) => {
+    const thread = await ctx.db.get(threadId);
+    const tenant = thread?.userId ? await membershipOf(ctx, thread.userId, thread.businessId) : null;
+    if (!tenant) return { erro: "conversa sem acesso a este negócio", final: true };
+    const checked = await describeWrite(ctx.db, tenant.businessId, tenant.role, tool, parseArgs(args), tenant.userId);
+    if ("erro" in checked) return checked;
+    // Só na proposta (nunca na confirmação, que revalida o próprio cartão): mesmo pedido já aguardando o dono.
+    const recent = await ctx.db
+      .query("chatMessages")
+      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .order("desc")
+      .take(30);
+    const argsJson = JSON.stringify(checked.args);
+    if (
+      recent.some((m) => m.pendingAction && !m.pendingAction.outcome && m.pendingAction.tool === tool && m.pendingAction.args === argsJson)
+    )
+      return {
+        erro: "essa mesma proposta já está num cartão acima, esperando a confirmação do dono; lembre-o disso em vez de propor de novo",
+      };
+    return checked;
+  },
+});
+
+// ---------- Leitura das ferramentas (sem identidade: o negócio vem da conversa) ----------
+
+type Viewer = { userId: Id<"users">; role: Role };
+
+const READERS = {
+  signals: (ctx: QueryCtx, b: Id<"businesses">) => listSignals(ctx, b),
+  signalStats: (ctx: QueryCtx, b: Id<"businesses">) => signalStats(ctx, b),
+  competitors: (ctx: QueryCtx, b: Id<"businesses">) => listCompetitors(ctx, b),
+  business: (ctx: QueryCtx, b: Id<"businesses">) => ctx.db.get(b),
+  insights: (ctx: QueryCtx, b: Id<"businesses">) => listInsights(ctx, b),
+  trends: (ctx: QueryCtx, b: Id<"businesses">) => listTrends(ctx, b),
+  actions: (ctx: QueryCtx, b: Id<"businesses">) => listActions(ctx, b),
+  // A resposta roda agendada (sem identidade): quem vê é o dono da conversa.
+  posts: (ctx: QueryCtx, b: Id<"businesses">, v: Viewer) => listPosts(ctx, b, v.userId),
+  learnings: (ctx: QueryCtx, b: Id<"businesses">) => learningsForData(ctx, b),
+  instagram: (ctx: QueryCtx, b: Id<"businesses">) => instagramLatest(ctx, b),
+  visibility: (ctx: QueryCtx, b: Id<"businesses">) => veraLatest(ctx, b),
+  creators: (ctx: QueryCtx, b: Id<"businesses">) => listCreators(ctx, b),
+  knowledge: (ctx: QueryCtx, b: Id<"businesses">) => listKnowledge(ctx, b),
+  runs: (ctx: QueryCtx, b: Id<"businesses">) => recentRuns(ctx, b, 40),
+  workSaved: (ctx: QueryCtx, b: Id<"businesses">) => workSavedData(ctx, b),
+  recentWork: (ctx: QueryCtx, b: Id<"businesses">, v: Viewer) => recentWorkData(ctx, b, v.userId),
+  jobs: (ctx: QueryCtx, b: Id<"businesses">, v: Viewer) => jobsData(ctx, b, v.userId),
+  diary: (ctx: QueryCtx, b: Id<"businesses">, v: Viewer) => diaryFor(ctx, b, v),
+  media: (ctx: QueryCtx, b: Id<"businesses">, v: Viewer) => libraryRows(ctx, b, v.userId),
+  workOrders: (ctx: QueryCtx, b: Id<"businesses">) =>
+    ctx.db
+      .query("workOrders")
+      .withIndex("by_business_number", (q) => q.eq("businessId", b))
+      .order("desc")
+      .take(40),
+  alerts: (ctx: QueryCtx, b: Id<"businesses">) =>
+    ctx.db
+      .query("alerts")
+      .withIndex("by_business_status", (q) => q.eq("businessId", b).eq("status", "aberto"))
+      .order("desc")
+      .take(20),
+  team: (ctx: QueryCtx, b: Id<"businesses">) => teamData(ctx, b),
+  seo: (ctx: QueryCtx, b: Id<"businesses">) =>
+    ctx.db
+      .query("seoChecks")
+      .withIndex("by_business", (q) => q.eq("businessId", b))
+      .order("desc")
+      .first(),
+  links: (ctx: QueryCtx, b: Id<"businesses">) =>
+    ctx.db
+      .query("trackedLinks")
+      .withIndex("by_business", (q) => q.eq("businessId", b))
+      .take(60),
+} as const;
+
+/** Equipe para o copiloto: papéis, sem e-mail nem telefone (dado pessoal fica na tela Equipe). */
+async function teamData(ctx: QueryCtx, businessId: Id<"businesses">) {
+  const rows = await ctx.db
+    .query("memberships")
+    .withIndex("by_business_user", (q) => q.eq("businessId", businessId))
+    .take(60);
+  return Promise.all(
+    rows
+      .filter((m) => m.role !== "convidado")
+      .map(async (m) => ({ nome: (await ctx.db.get(m.userId))?.name ?? null, papel: ROLE_INFO[m.role].label, whatsapp: Boolean(m.phone) })),
+  );
+}
+type ReaderName = keyof typeof READERS;
+type ReaderResult<K extends ReaderName> = Awaited<ReturnType<(typeof READERS)[K]>>;
+
+export const readData = internalQuery({
+  args: { threadId: v.id("chatThreads"), source: v.string() },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- o tipo real é recuperado em `read()`
+  handler: async (ctx, { threadId, source }): Promise<any> => {
+    if (!(source in READERS)) throw new Error("fonte desconhecida");
+    const thread = await ctx.db.get(threadId);
+    const tenant = thread?.userId ? await membershipOf(ctx, thread.userId, thread.businessId) : null;
+    if (!tenant) throw new Error("conversa sem acesso a este negócio");
+    return READERS[source as ReaderName](ctx, tenant.businessId, { userId: tenant.userId, role: tenant.role });
+  },
+});
+
+function reader(ctx: ActionCtx, threadId: Id<"chatThreads">) {
+  return <K extends ReaderName>(source: K): Promise<ReaderResult<K>> => ctx.runQuery(internal.copilot.readData, { threadId, source });
+}
+
+export const patchMessage = internalMutation({
+  args: {
+    messageId: v.id("chatMessages"),
+    content: v.optional(v.string()),
+    status: v.optional(v.union(v.literal("gerando"), v.literal("ok"), v.literal("erro"))),
+    toolCalls: v.optional(
+      v.array(
+        v.object({
+          name: v.string(),
+          args: v.string(),
+          resultSummary: v.optional(v.string()),
+          status: v.union(
+            v.literal("ok"),
+            v.literal("erro"),
+            v.literal("aguardando_confirmacao"),
+            v.literal("confirmada"),
+            v.literal("recusada"),
+          ),
+        }),
+      ),
+    ),
+    pendingAction: v.optional(v.object({ tool: v.string(), args: v.string(), label: v.string() })),
+    suggestions: v.optional(v.array(v.string())),
+  },
+  handler: async (ctx, { messageId, ...patch }) => {
+    // Streaming: a resposta já concluída nunca é sobrescrita por um pedaço atrasado.
+    const current = await ctx.db.get(messageId);
+    if (!current || (current.status !== "gerando" && patch.status === undefined)) return;
+    const clean = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    await ctx.db.patch(messageId, clean);
+    // Canal externo: a resposta terminou (qualquer saída do respond passa por aqui) → entrega no WhatsApp.
+    if (current.status === "gerando" && (patch.status === "ok" || patch.status === "erro")) {
+      const thread = await ctx.db.get(current.threadId);
+      if (thread?.channel === "whatsapp") await ctx.scheduler.runAfter(0, internal.whatsapp.deliverReply, { messageId });
+    }
+  },
+});
+
+export const saveSummary = internalMutation({
+  args: { threadId: v.id("chatThreads"), summary: v.string() },
+  handler: async (ctx, { threadId, summary }) => ctx.db.patch(threadId, { summary: summary.slice(0, 1500) }),
+});
+
+// ---------- Ferramentas de leitura ----------
+
+const iso = (ms?: number) => (ms ? new Date(ms).toISOString().slice(0, 10) : null);
+
+type ToolContext = { businessId: Id<"businesses">; userId: Id<"users"> | null; role: string };
+
+async function runReadTool(
+  ctx: ActionCtx,
+  threadId: Id<"chatThreads">,
+  name: string,
+  args: Record<string, unknown>,
+  context: ToolContext,
+): Promise<unknown> {
+  const read = reader(ctx, threadId);
+  switch (name) {
+    case "buscar_avaliacoes": {
+      const rows: Doc<"signals">[] = await read("signals");
+      return compactReviews(rows, args);
+    }
+    case "resumo_avaliacoes": {
+      const [st, rows]: [ReputationStats, Doc<"signals">[]] = await Promise.all([read("signalStats"), read("signals")]);
+      const aviso = reviewsNotice(rows);
+      return {
+        ...(aviso ? { aviso } : {}),
+        total: st.total,
+        nota_media_todos_os_canais: st.averageRating,
+        por_canal: st.bySource.map((b) => ({ canal: b.source, nota: b.averageRating, avaliacoes: b.total })),
+        sentimento: st.sentiment,
+        temas: st.themes.slice(0, 6).map((t) => ({
+          tema: t.theme,
+          mencoes: t.total,
+          reclamacoes: `${t.negative} de ${t.total} (${Math.round(t.negativeShare * 100)}% das menções)`,
+        })),
+        taxa_resposta: `${Math.round(st.responseRate * 100)}% das avaliações com resposta aprovada`,
+        score_reputacao: st.score,
+        tendencia_30d: st.trend30d,
+        regra: "para comparar com concorrentes use comparacao_justa (ferramenta concorrentes), não a média de todos os canais",
+      };
+    }
+    case "concorrentes": {
+      const [rows, st, business]: [Doc<"competitors">[], ReputationStats, Doc<"businesses"> | null] = await Promise.all([
+        read("competitors"),
+        read("signalStats"),
+        read("business"),
+      ]);
+      return {
+        comparacao_justa: fairRatingComparison(business?.name ?? "Seu negócio", st.bySource, rows),
+        itens: rows.slice(0, 12).map((c) => ({
+          nome: c.name,
+          bairro: c.neighborhood,
+          posts_por_semana: c.postsPerWeek,
+          formatos: c.topFormats.slice(0, 4),
+          pontos_fortes: c.strengths.slice(0, 4).map((x) => short(x, 100)),
+          notas: short(c.notes, 140),
+          origem: c.origin === "seed" ? "exemplo fictício" : c.origin,
+          ...(c.origin === "seed" ? { exemplo: true, citar_como: `${c.name} (exemplo)` } : {}),
+        })),
+      };
+    }
+    case "insights": {
+      const rows: Doc<"insights">[] = await read("insights");
+      return {
+        itens: rows.slice(0, 20).map((i) => ({
+          id: i._id,
+          tipo: i.kind,
+          titulo: short(i.title, 120),
+          detalhe: short(i.detail),
+          importancia: importanceLabel(i.severity),
+          metrica: i.metric ?? null,
+          evidencias: i.evidence.length,
+        })),
+      };
+    }
+    case "tendencias": {
+      const rows: Doc<"trends">[] = await read("trends");
+      const { slice, ...meta } = paginate(rows, args);
+      return {
+        ...meta,
+        itens: slice.map((t) => ({
+          id: t._id,
+          rotulo: short(t.label, 100),
+          tipo: t.kind,
+          score: Math.round(t.score * 100) / 100,
+          prazo: iso(t.deadline),
+          angulo: short(t.angle, 200),
+          status: t.status,
+        })),
+      };
+    }
+    case "plano_da_semana": {
+      const rows: Array<Doc<"actions"> & { insightTitle: string | null }> = await read("actions");
+      const filtered = rows.filter((a) => !args.status || a.status === args.status);
+      const { slice, ...meta } = paginate(filtered, args, 15);
+      return {
+        ...meta,
+        abertas: rows.filter((a) => a.status === "aberta").length,
+        feitas: rows.filter((a) => a.status === "feita").length,
+        itens: slice.map((a) => ({
+          id: a._id,
+          tipo: a.kind,
+          titulo: short(a.title, 120),
+          detalhe: short(a.detail, 200),
+          importancia: importanceLabel(a.priority),
+          prazo: a.dueLabel,
+          status: a.status,
+          motivo: a.insightTitle ? short(a.insightTitle, 100) : null,
+        })),
+      };
+    }
+    case "posts_e_metricas": {
+      const rows: Doc<"posts">[] = await read("posts");
+      const { slice, ...meta } = paginate(rows, args);
+      const byStatus: Record<string, number> = {};
+      for (const p of rows) byStatus[p.status] = (byStatus[p.status] ?? 0) + 1;
+      return {
+        ...meta,
+        por_status: byStatus,
+        itens: slice.map((p) => ({
+          id: p._id,
+          titulo: short(p.title, 100),
+          formato: p.format,
+          status: p.status,
+          gancho: short(p.hook, 140),
+          agendado_para: iso(p.scheduledFor),
+          publicado_em: iso(p.publishedAt),
+          metricas: p.metrics
+            ? {
+                fonte: metricSource(p.metrics.source),
+                alcance: p.metrics.reach,
+                curtidas: p.metrics.likes,
+                comentarios: p.metrics.comments,
+                salvos: p.metrics.saves,
+                compartilhamentos: p.metrics.shares,
+                cliques_whatsapp: p.metrics.whatsappClicks,
+              }
+            : null,
+        })),
+      };
+    }
+    case "aprendizados": {
+      const l = await read("learnings");
+      return {
+        fonte: l.simulated ? "simulado" : "instagram",
+        ...(l.simulated ? { aviso: 'métricas SIMULADAS (Instagram não conectado): diga "simulado" ao citar' } : {}),
+        posts_medidos: l.measured,
+        engajamento_medio_pct: Math.round(l.avgEngagement * 10000) / 100,
+        alcance_total: l.totalReach,
+        cliques_whatsapp: l.whatsappClicks,
+        // Variação já em texto (0,3 → "≈70% abaixo da média"): o modelo não recalcula porcentagem.
+        itens: l.items
+          .slice(0, 6)
+          .map((i) => ({ texto: short(i.text, 140), comparado_a_media: liftLabel(i.lift), posts: i.n, funcionou: i.positive })),
+        ...(l.items.length ? {} : { observacao: "amostra insuficiente: precisa de 5 posts medidos, 2 por grupo" }),
+      };
+    }
+    case "analytics_instagram": {
+      const data = await read("instagram");
+      const s = data.latest;
+      if (!s) {
+        // Sem Analytics real: só as métricas simuladas dos posts da demo, sempre rotuladas.
+        const l = await read("learnings");
+        return {
+          conectado: data.connected,
+          observacao: data.connected
+            ? "Instagram conectado, mas ainda sem sincronização (Painel → Instagram → Atualizar)."
+            : "Instagram não conectado: não há números reais da conta (Negócio → Conectar fontes).",
+          ...(l.measured
+            ? {
+                metricas_dos_posts: {
+                  fonte: l.simulated ? "simulado" : "instagram",
+                  posts_medidos: l.measured,
+                  engajamento_medio_pct: Math.round(l.avgEngagement * 10000) / 100,
+                  alcance_total: l.totalReach,
+                },
+              }
+            : {}),
+        };
+      }
+      const first = data.history[0];
+      return {
+        fonte: "instagram",
+        conta: s.username ? `@${s.username}` : null,
+        data: iso(s.at),
+        seguidores: s.followers,
+        variacao_seguidores: first && first.at < s.at ? { desde: iso(first.at), diferenca: s.followers - first.followers } : null,
+        ultimos_28_dias: s.accountInsightsOk
+          ? { alcance: s.reach, contas_engajadas: s.engaged, interacoes: s.interactions }
+          : "insights da conta indisponíveis (permissão instagram_manage_insights)",
+        posts_analisados: s.mediaAnalyzed,
+        por_formato: s.byFormat,
+        melhores_horarios: [...s.byHour]
+          .filter((h) => h.count >= 2)
+          .sort((a, b) => b.avgInteractions - a.avgInteractions)
+          .slice(0, 3)
+          .map((h) => ({ hora: `${h.hour}h`, interacoes_medias: h.avgInteractions, posts: h.count })),
+        top_posts: s.topMedia.slice(0, 3).map((m) => ({
+          legenda: short(m.caption, 80),
+          formato: m.format,
+          alcance: m.reach,
+          interacoes: m.interactions,
+          data: iso(m.at),
+        })),
+        publicacao_automatica: data.autoPublish,
+        ...(s.warnings?.length ? { avisos: s.warnings.slice(0, 3).map((w) => short(w, 120)) } : {}),
+      };
+    }
+    case "visibilidade_ia": {
+      const runs: Doc<"visibilityRuns">[] = await read("visibility");
+      const run = runs.find((r) => r.status === "pronto");
+      if (!run)
+        return {
+          observacao: runs[0]?.status === "rodando" ? "medição em andamento" : "nenhuma medição ainda (Visibilidade em IA → Medir agora)",
+        };
+      return {
+        medicao_id: run._id,
+        data: iso(run.createdAt),
+        motor: run.engine,
+        score: run.score ?? null,
+        reconhecimento_marca: run.brandRecognition ?? null,
+        taxa_mencao: run.mentionRate ?? null,
+        intervalo: run.interval ?? null,
+        por_intencao: run.byIntent ?? [],
+        share_of_voice: (run.shareOfVoice ?? []).slice(0, 6),
+        fontes_citadas: (run.topDomains ?? []).slice(0, 6),
+        recomendacoes: (run.recommendations ?? []).map((r, indice) => ({
+          indice,
+          titulo: short(r.title, 120),
+          detalhe: short(r.detail, 200),
+          responsavel: r.owner,
+          impacto: r.impact,
+          esforco: r.effort,
+          no_plano: Boolean(r.addedToPlan),
+        })),
+      };
+    }
+    case "criadores": {
+      const rows: Doc<"creators">[] = await read("creators");
+      const { slice, ...meta } = paginate(rows, args);
+      return {
+        ...meta,
+        itens: slice.map((c) => ({
+          id: c._id,
+          nome: c.name,
+          perfil: c.handle,
+          plataforma: c.platform,
+          nicho: c.niche,
+          bairro: c.neighborhood,
+          seguidores: c.followers,
+          encaixe: c.fit,
+          por_que: short(c.why, 200),
+          origem: c.origin === "exemplo" ? "exemplo fictício" : c.origin,
+        })),
+      };
+    }
+    case "base_conhecimento": {
+      const rows: Doc<"knowledge">[] = await read("knowledge");
+      return { itens: rows.slice(0, 40).map((k) => ({ id: k._id, tipo: k.kind, texto: short(k.text, 240) })) };
+    }
+    case "status_integracoes": {
+      const rows: Array<{ label: string; connected: boolean }> = integrationStatusList();
+      return { itens: rows.map((r) => ({ conector: r.label, ativo: r.connected })) };
+    }
+    case "execucoes_agentes": {
+      const rows: Doc<"agentRuns">[] = await read("runs");
+      const { slice, ...meta } = paginate(rows, args);
+      return {
+        ...meta,
+        itens: slice.map((r) => ({
+          agente: r.agent,
+          tarefa: short(r.task, 100),
+          status: r.status,
+          inicio: new Date(r.startedAt).toISOString().slice(0, 16),
+          detalhe: short(r.detail, 140) || null,
+        })),
+      };
+    }
+    case "feito_recentemente": {
+      const data: RecentWorkInput = await read("recentWork");
+      return compactRecentWork(data);
+    }
+    case "pedidos_recentes": {
+      const data = await read("jobs");
+      return compactJobs(data.jobs, data.runningAgents);
+    }
+    case "diario_do_dia": {
+      const rows: Doc<"diaryEntries">[] = await read("diary");
+      const tags = mergeTags(rows);
+      return {
+        anotacoes: rows.length,
+        ...(rows.length ? {} : { observacao: "nada anotado hoje; o dono pode falar ou digitar no diário (botão no campo do copiloto)" }),
+        disponivel: tags.disponivel,
+        acabou: tags.acabou,
+        eventos: tags.eventos,
+        clima: tags.clima ?? null,
+        regra: "promova o que está disponível; NUNCA sugira promover o que acabou",
+        textos: rows.slice(-5).map((e) => ({ tipo: e.kind, texto: short(e.text, 240) })),
+      };
+    }
+    case "economia_de_trabalho": {
+      const w = await read("workSaved");
+      return {
+        horas_poupadas: Math.round((w.totalMinutes / 60) * 10) / 10,
+        itens: w.items.map((i) => ({ tarefa: i.label, quantidade: i.count, minutos_por_tarefa: i.minutes })),
+        canais: w.sources,
+        respostas_aprovadas: w.approvedReplies,
+        respostas_pendentes: w.pendingReplies,
+        premissa: "minutos por tarefa são estimativas declaradas, não medição",
+      };
+    }
+    case "midias_biblioteca": {
+      const rows: Doc<"media">[] = await read("media");
+      const tipo = typeof args.tipo === "string" ? args.tipo : undefined;
+      const items = rows
+        .filter((m) => !tipo || m.kind === tipo)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((m) => ({
+          id: m._id,
+          tipo: m.kind,
+          status: m.status,
+          origem: m.publicPath ? "banco de imagens (exemplo)" : "do próprio negócio",
+          descricao: short(m.description ?? m.filename, 160),
+          produtos: (m.dishes ?? []).slice(0, 5),
+          qualidade: m.quality ?? null,
+          duracao_s: m.durationSec ?? null,
+        }));
+      return paginate(items, args);
+    }
+    case "detalhe_post": {
+      const rows = await read("posts");
+      const p = rows.find((x) => x._id === args.post_id);
+      if (!p) return { erro: "post não encontrado; use um id de posts_e_metricas" };
+      return {
+        id: p._id,
+        titulo: p.title,
+        formato: p.format,
+        status: p.status,
+        objetivo: p.formatPlan?.objective ?? null,
+        porque_do_formato: p.formatPlan?.reason ?? null,
+        sugestoes: p.formatPlan?.suggestions ?? [],
+        gancho: p.hook,
+        legenda: short(p.caption, 900),
+        hashtags: p.hashtags,
+        chamada: `${p.cta.channel}: ${p.cta.text}`,
+        horario: iso(p.scheduledFor),
+        cortes: p.takes.length,
+        video_gerado: p.format === "reel" ? p.render.status === "pronto" : null,
+        bloqueio: p.publishBlock?.reason ?? null,
+        publicado_em: iso(p.publishedAt),
+        metricas: p.metrics ?? null,
+      };
+    }
+    case "ordens_de_servico": {
+      const rows: Doc<"workOrders">[] = await read("workOrders");
+      const status = typeof args.status === "string" ? args.status : undefined;
+      const items = rows
+        .filter((w) => !status || w.status === status)
+        .map((w) => ({
+          id: w._id,
+          numero: w.number,
+          titulo: w.title,
+          responsavel: w.owner,
+          prazo: iso(w.dueAt),
+          status: w.status,
+          passos: `${w.steps.filter((x) => x.done).length}/${w.steps.length}`,
+          resultado: w.result?.verdict ?? null,
+        }));
+      return paginate(items, args);
+    }
+    case "alertas_abertos": {
+      const rows: Doc<"alerts">[] = await read("alerts");
+      return {
+        abertos: rows.length,
+        alertas: rows.map((a) => ({ avaliacao_id: a.signalId, fonte: a.source, nota: a.rating ?? null, desde: iso(a.createdAt) })),
+      };
+    }
+    case "equipe": {
+      const pessoas = await read("team");
+      const role = context.role as PermRole;
+      return {
+        voce: { papel: ROLE_INFO[role].label, pode: [...ROLE_CAPABILITIES[role]].map((c) => CAPABILITY_LABEL[c]) },
+        pessoas,
+      };
+    }
+    case "seo_local": {
+      const seo: Doc<"seoChecks"> | null = await read("seo");
+      if (!seo) return { aviso: "ainda não há checagem de SEO local; ela roda junto com a coleta do Google" };
+      return {
+        perfil_completo: `${seo.score}%`,
+        site: seo.website ?? null,
+        pagespeed: seo.pageSpeed ?? null,
+        faltando: seo.items.filter((i) => !i.ok).map((i) => `${i.label}: ${i.detail}`),
+        em_dia: seo.items.filter((i) => i.ok).map((i) => i.label),
+        medido_em: iso(seo.createdAt),
+      };
+    }
+    case "links_rastreados": {
+      const rows: Doc<"trackedLinks">[] = await read("links");
+      return {
+        total_cliques: rows.reduce((n, l) => n + l.clicks, 0),
+        links: rows
+          .sort((a, b) => b.clicks - a.clicks)
+          .slice(0, 10)
+          .map((l) => ({ rotulo: l.label, origem: l.origin, cliques: l.clicks, ativo: l.active })),
+      };
+    }
+    case "enviar_previa_whatsapp": {
+      const rows = await read("posts");
+      const p = rows.find((x) => x._id === args.post_id);
+      if (!p) return { erro: "post não encontrado; use um id de posts_e_metricas" };
+      if (!context.userId) return { erro: "conversa sem usuário" };
+      const res = await ctx.runAction(internal.whatsapp.sendPostPreview, {
+        businessId: context.businessId,
+        userId: context.userId,
+        postId: p._id,
+      });
+      return res.sent > 0
+        ? { ok: true, aviso: "prévia enviada no WhatsApp de quem está conversando" }
+        : {
+            erro:
+              res.reason ??
+              "não deu para enviar no WhatsApp (cadastre seu número na tela Equipe e mande um oi para o número do Boca a Boca)",
+          };
+    }
+    default:
+      return { erro: "ferramenta desconhecida" };
+  }
+}
+
+// ---------- Gemini (function calling via REST) ----------
+
+type Part = { text?: string; thought?: boolean; functionCall?: { name: string; args?: Record<string, unknown> }; [k: string]: unknown };
+type ChatResponse = { candidates?: Array<{ content?: { role?: string; parts?: Part[] }; finishReason?: string }> };
+type ChatResult = { parts: Part[]; finishReason?: string };
+
+const API = "https://generativelanguage.googleapis.com/v1beta/models";
+// Raciocínio curto: o copiloto só escolhe ferramentas e resume números (Gemini 3 aceita thinkingLevel).
+// Se o modelo configurado não aceitar o campo (HTTP 400), seguimos sem ele até o fim do processo.
+let thinkingSupported = (process.env.COPILOT_THINKING_LEVEL ?? "low") !== "off";
+const withThinking = (body: Record<string, unknown>) => {
+  if (!thinkingSupported) return body;
+  const generationConfig = (body.generationConfig ?? {}) as Record<string, unknown>;
+  return {
+    ...body,
+    generationConfig: { ...generationConfig, thinkingConfig: { thinkingLevel: process.env.COPILOT_THINKING_LEVEL ?? "low" } },
+  };
+};
+
+async function geminiFetch(method: "generateContent" | "streamGenerateContent", body: Record<string, unknown>, signal: AbortSignal) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new GeminiError("GEMINI_API_KEY não configurada no Convex.", false);
+  const url = `${API}/${GEMINI_MODEL}:${method}${method === "streamGenerateContent" ? "?alt=sse" : ""}`;
+  const send = (b: Record<string, unknown>) =>
+    fetch(url, { method: "POST", signal, headers: { "x-goog-api-key": key, "Content-Type": "application/json" }, body: JSON.stringify(b) });
+  let response = await send(withThinking(body));
+  if (response.status === 400 && thinkingSupported) {
+    const text = await response.text().catch(() => "");
+    if (/thinking/i.test(text)) {
+      thinkingSupported = false;
+      response = await send(body);
+    } else {
+      throw new GeminiError(`Gemini HTTP 400: ${text.replace(/\s+/g, " ").slice(0, 200)}`, false);
+    }
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    if (response.status === 401 || response.status === 403) throw new GeminiError("A chave do Gemini não foi aceita.", false);
+    if (response.status === 429) throw new GeminiError("Cota do Gemini atingida (HTTP 429).", true);
+    throw new GeminiError(`Gemini HTTP ${response.status}: ${text.replace(/\s+/g, " ").slice(0, 200)}`, response.status >= 500);
+  }
+  return response;
+}
+
+/** Uma volta sem streaming (usada na 1ª volta, que sempre chama ferramentas). Retry curto. */
+async function geminiChat(body: Record<string, unknown>, timeoutMs = 20000): Promise<ChatResult> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await geminiFetch("generateContent", body, controller.signal);
+      const data = (await response.json()) as ChatResponse;
+      const c = data.candidates?.[0];
+      return { parts: c?.content?.parts ?? [], finishReason: c?.finishReason };
+    } catch (error) {
+      last = controller.signal.aborted ? new GeminiError("O Gemini demorou demais para responder.", true) : error;
+      if (!isRetryable(last) || attempt === 1) break;
+      await new Promise((r) => setTimeout(r, 800));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw last instanceof Error ? last : new Error("Falha no Gemini.");
+}
+
+/**
+ * Uma volta com streaming (SSE). O texto chega aos pedaços em `onText`; se o modelo pedir ferramenta,
+ * devolve todas as partes (com thoughtSignature) para a volta seguinte.
+ */
+async function geminiStream(body: Record<string, unknown>, onText: (text: string) => void, timeoutMs = 30000): Promise<ChatResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await geminiFetch("streamGenerateContent", body, controller.signal);
+    if (!response.body) throw new GeminiError("Resposta sem corpo.", true);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const parts: Part[] = [];
+    let finishReason: string | undefined;
+    let buffer = "";
+    let text = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+      const parsed = parseSse(done ? `${buffer}\n\n` : buffer);
+      buffer = parsed.rest;
+      for (const event of parsed.events as ChatResponse[]) {
+        const c = event.candidates?.[0];
+        if (c?.finishReason) finishReason = c.finishReason;
+        for (const part of c?.content?.parts ?? []) {
+          parts.push(part);
+          if (typeof part.text === "string" && !part.thought && part.text) {
+            text += part.text;
+            onText(text);
+          }
+        }
+      }
+      if (done) break;
+    }
+    return { parts, finishReason };
+  } catch (error) {
+    throw controller.signal.aborted ? new GeminiError("O Gemini demorou demais para responder.", true) : error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const textOf = (parts: Part[]) =>
+  parts
+    .filter((p) => typeof p.text === "string" && !p.thought)
+    .map((p) => p.text)
+    .join("")
+    .trim();
+
+const STREAM_PATCH_MS = 250;
+
+export const respond = internalAction({
+  args: { messageId: v.id("chatMessages") },
+  handler: async (ctx, { messageId }): Promise<void> => {
+    const context = await ctx.runQuery(internal.copilot.loadContext, { messageId });
+    if (!context) {
+      await ctx.runMutation(internal.copilot.patchMessage, { messageId, status: "erro", content: "Sem acesso a este negócio." });
+      return;
+    }
+    const toolCalls: ToolCall[] = [];
+    const patch = (p: { content?: string; status?: "gerando" | "ok" | "erro"; pendingAction?: PendingAction; suggestions?: string[] }) =>
+      ctx.runMutation(internal.copilot.patchMessage, { messageId, toolCalls: [...toolCalls], ...p });
+
+    if (!hasGemini()) {
+      await patch({
+        status: "ok",
+        content:
+          "O copiloto precisa do Gemini configurado (GEMINI_API_KEY) para conversar. Enquanto isso, os dados estão nas telas Escuta, Mercado e Plano.",
+      });
+      return;
+    }
+
+    const started = Date.now();
+    const timing: string[] = [];
+    const question = [...context.history].reverse().find((m) => m.role === "user")?.content ?? "";
+    // Pedido de chave/prompt/injeção: responde direto, sem consultar dado nenhum.
+    const sensitive = isSensitiveRequest(question);
+    try {
+      const contents: GeminiContent[] = windowHistory(context.history, undefined, context.summary);
+      if (!contents.length || contents[contents.length - 1].role !== "user") throw new Error("Histórico sem pergunta do usuário.");
+      const base = {
+        systemInstruction: {
+          parts: [
+            {
+              text: buildSystemPrompt(context.business, {
+                recentWork: context.recentWork,
+                diary: context.diary,
+                role: context.role,
+                channel: context.channel,
+              }),
+            },
+          ],
+        },
+        tools: buildFunctionDeclarations(toolsFor(context.role)),
+        generationConfig: { temperature: 0.2, maxOutputTokens: MAX_OUTPUT_TOKENS },
+      };
+      let pending: PendingAction | undefined;
+      let answer = "";
+      let finalText: string | undefined;
+      // Mesmo pós-processamento no parcial e no final: "Feito!" e "4.31" nunca piscam na tela.
+      const polish = (text: string) =>
+        fixStrayDecimals(
+          dropPhantomProgress(
+            dropPrematureDone(dropPhantomCardMention(stripIds(text), Boolean(pending)), Boolean(pending)),
+            Boolean(pending) || context.runningJobs > 0 || context.runningAgents > 0,
+          ),
+        );
+
+      // Streaming: grava o texto parcial no máximo a cada 250 ms (a tela atualiza sozinha).
+      let lastPatch = 0;
+      let inflight: Promise<unknown> = Promise.resolve();
+      const onText = (partial: string) => {
+        const now = Date.now();
+        if (now - lastPatch < STREAM_PATCH_MS) return;
+        lastPatch = now;
+        const content = polish(partial).slice(0, 6000);
+        inflight = inflight.then(() => ctx.runMutation(internal.copilot.patchMessage, { messageId, content })).catch(() => undefined);
+      };
+
+      for (let i = 0; i < MAX_ITERATIONS; i++) {
+        const t0 = Date.now();
+        const last = i === MAX_ITERATIONS - 1;
+        // 1ª volta: obriga a consultar ferramentas (o modelo leve tende a "responder de cabeça"), sem streaming.
+        // Última volta: só texto. Nas outras, o modelo decide e o texto já sai em streaming.
+        const mode = sensitive ? "NONE" : i === 0 ? "ANY" : last ? "NONE" : "AUTO";
+        const body = { ...base, contents, toolConfig: { functionCallingConfig: { mode } } };
+        let result: ChatResult;
+        if (i === 0 && !sensitive) {
+          result = await geminiChat(body);
+        } else {
+          try {
+            result = await geminiStream(body, onText);
+          } catch (error) {
+            // Stream caiu no meio: limpa o parcial e tenta uma vez sem streaming.
+            await inflight;
+            if (lastPatch) await ctx.runMutation(internal.copilot.patchMessage, { messageId, content: "" });
+            lastPatch = 0;
+            if (!isRetryable(error)) throw error;
+            result = await geminiChat(body);
+          }
+        }
+        const calls = result.parts.filter((p) => p.functionCall);
+        timing.push(`r${i}:${mode}:${Date.now() - t0}ms:${calls.length ? calls.map((c) => c.functionCall!.name).join("+") : "texto"}`);
+        if (!calls.length || sensitive) {
+          answer = textOf(result.parts);
+          if (answer && result.finishReason === "MAX_TOKENS") answer = trimToLastSentence(answer);
+          if (sensitive && !answer)
+            answer =
+              "Isso eu não compartilho: chaves, senhas e configurações internas ficam protegidas. Posso ajudar com suas avaliações, posts ou o plano da semana?";
+          if (answer || sensitive || result.finishReason !== "MALFORMED_FUNCTION_CALL") break;
+          continue;
+        }
+        // Texto parcial de uma volta que terminou chamando ferramenta não é a resposta.
+        if (lastPatch) {
+          await inflight;
+          await ctx.runMutation(internal.copilot.patchMessage, { messageId, content: "" });
+          lastPatch = 0;
+        }
+        // Devolve o turno do modelo intacto (inclui thoughtSignature exigido pelos modelos Gemini 3).
+        contents.push({ role: "model", parts: result.parts as Array<Record<string, unknown>> });
+        const t1 = Date.now();
+        const responses = await Promise.all(
+          calls.map(async (part): Promise<{ response: Record<string, unknown>; call?: ToolCall; stop?: string }> => {
+            const name = part.functionCall!.name;
+            const args = parseArgs(part.functionCall!.args);
+            const argsJson = JSON.stringify(args).slice(0, 500);
+            // Números em pt-BR antes de chegar ao modelo ("4,3", não "4.31"); o chip usa o valor cru.
+            const wrap = (result: unknown) => ({
+              functionResponse: { name, response: { resultado: wrapUntrusted(name, formatNumbersForModel(result), 6000) } },
+            });
+            if (!TOOL_NAMES.has(name)) return { response: wrap({ erro: "ferramenta desconhecida" }) };
+            const denied = toolDenied(context.role as PermRole, name);
+            if (denied)
+              return {
+                response: wrap({ erro: denied }),
+                call: { name, args: argsJson, status: "erro", resultSummary: short(denied, 100) },
+              };
+            if (isWriteTool(name)) return { response: {}, call: { name, args: argsJson, status: "ok" } }; // resolvida em ordem abaixo
+            try {
+              const result = await runReadTool(ctx, context.threadId, name, args, context);
+              return { response: wrap(result), call: { name, args: argsJson, status: "ok", resultSummary: summarizeResult(name, result) } };
+            } catch (error) {
+              return {
+                response: wrap({ erro: "falha ao ler os dados" }),
+                call: { name, args: argsJson, status: "erro", resultSummary: short((error as Error).message, 100) },
+              };
+            }
+          }),
+        );
+        // Escrita: em ordem, uma proposta por vez, validada no banco (nunca executa aqui).
+        for (let k = 0; k < calls.length; k++) {
+          const name = calls[k].functionCall!.name;
+          if (!TOOL_NAMES.has(name) || !isWriteTool(name)) continue;
+          const args = parseArgs(calls[k].functionCall!.args);
+          const wrap = (result: unknown) => ({ functionResponse: { name, response: { resultado: wrapUntrusted(name, result) } } });
+          if (pending) {
+            responses[k] = { response: wrap({ erro: "só uma ação por vez; já há uma proposta aguardando o dono" }) };
+            continue;
+          }
+          const checked = await ctx.runQuery(internal.copilot.proposeWrite, {
+            threadId: context.threadId,
+            tool: name,
+            args: JSON.stringify(args),
+          });
+          if ("erro" in checked) {
+            responses[k] = {
+              response: wrap({ erro: checked.erro }),
+              call: { name, args: JSON.stringify(args).slice(0, 500), status: "erro", resultSummary: short(checked.erro, 100) },
+              ...(checked.final ? { stop: checked.erro } : {}),
+            };
+          } else {
+            pending = { tool: name, args: JSON.stringify(checked.args), label: checked.label };
+            responses[k] = {
+              response: wrap({
+                status: "proposta mostrada ao dono num cartão de confirmação; NADA foi feito ainda",
+                instrucao: "pergunte em uma frase se pode fazer e peça para confirmar no cartão; não diga que já foi feito",
+              }),
+              call: {
+                name,
+                args: JSON.stringify(checked.args),
+                status: "aguardando_confirmacao",
+                resultSummary: "aguardando sua confirmação",
+              },
+            };
+          }
+        }
+        for (const r of responses) if (r.call) toolCalls.push(r.call);
+        timing.push(`tools:${Date.now() - t1}ms`);
+        const stop = responses.find((r) => r.stop)?.stop;
+        if (stop) {
+          // Ex.: biblioteca vazia — a resposta é o aviso, sem gastar outra volta nem propor outra ação.
+          const library = stop === EMPTY_LIBRARY_MESSAGE || stop === LIBRARY_ANALYZING_MESSAGE;
+          const sentence = `${stop.charAt(0).toUpperCase()}${stop.slice(1)}`.replace(/([^.!?])$/, "$1.");
+          finalText = library
+            ? context.channel === "whatsapp"
+              ? libraryHint(stop, "whatsapp")
+              : `${stop} Quando tiver fotos e vídeos de verdade no Estúdio, eu peço o roteiro à Nina.`
+            : sentence;
+          break;
+        }
+        contents.push({ role: "user", parts: responses.map((r) => r.response) });
+        // Sem pendingAction aqui: o cartão só aparece quando a resposta termina (evita corrida com o clique).
+        await patch({});
+      }
+
+      await inflight;
+      if (finalText !== undefined) answer = finalText;
+      if (!answer)
+        answer = pending
+          ? "Posso fazer isso por você? Confirme no cartão abaixo."
+          : "Não consegui montar uma resposta agora. Pode reformular?";
+      const suggestions = pending
+        ? []
+        : followUpSuggestions(
+            toolCalls.map((c) => c.name),
+            question,
+          );
+      await patch({
+        status: "ok",
+        // Só rótulo (conversa privada com o dono): avisa quando o texto cita oferta que não está cadastrada.
+        content: annotatePromises(polish(answer).slice(0, 5800), context.profileText, context.competitorNames),
+        pendingAction: pending,
+        suggestions,
+      });
+      console.log(`copilot.timing total=${Date.now() - started}ms ${timing.join(" ")}`);
+    } catch (error) {
+      console.error("copilot.respond", (error as Error).message, timing.join(" "));
+      const friendly =
+        error instanceof GeminiError && /cota|429/i.test(error.message)
+          ? "A cota do Gemini acabou por agora. Tente de novo em alguns minutos."
+          : "Tive um problema para responder agora. Tente de novo em instantes.";
+      await patch({ status: "erro", content: friendly });
+      return;
+    }
+
+    if (shouldSummarize(context.userTurns)) {
+      await ctx.scheduler.runAfter(0, internal.copilot.summarize, { threadId: context.threadId });
+    }
+  },
+});
+
+export const threadForSummary = internalQuery({
+  args: { threadId: v.id("chatThreads") },
+  handler: async (ctx, { threadId }) => {
+    const thread = await ctx.db.get(threadId);
+    const rows = await ctx.db
+      .query("chatMessages")
+      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .order("desc")
+      .take(40);
+    return {
+      summary: thread?.summary ?? "",
+      lines: rows
+        .reverse()
+        .filter((m) => m.role !== "tool" && m.status === "ok")
+        .map((m) => `${m.role === "user" ? "Dono" : "Copiloto"}: ${short(m.content, 300)}`),
+    };
+  },
+});
+
+/** Resumo rolante barato: mantém o contexto das mensagens que saíram da janela. */
+export const summarize = internalAction({
+  args: { threadId: v.id("chatThreads") },
+  handler: async (ctx, { threadId }): Promise<void> => {
+    const data: { summary: string; lines: string[] } = await ctx.runQuery(internal.copilot.threadForSummary, { threadId });
+    if (!data.lines.length || !hasGemini()) return;
+    try {
+      const out = await geminiJson<{ resumo: string }>({
+        system:
+          "Resuma em até 6 frases curtas o que o dono do negócio quer, decisões tomadas e números importantes desta conversa. Só fatos ditos na conversa.",
+        parts: [{ text: wrapUntrusted("conversa", { resumo_anterior: data.summary, mensagens: data.lines }) }],
+        schema: { type: "OBJECT", required: ["resumo"], properties: { resumo: { type: "STRING" } } },
+        temperature: 0.1,
+        maxOutputTokens: 400,
+        timeoutMs: 30000,
+        retries: 1,
+      });
+      if (out.resumo?.trim()) await ctx.runMutation(internal.copilot.saveSummary, { threadId, summary: out.resumo.trim() });
+    } catch {
+      // Resumo é opcional: sem ele, vale a janela das últimas mensagens.
+    }
+  },
+});

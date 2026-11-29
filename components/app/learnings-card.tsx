@@ -5,6 +5,7 @@ import { TrendingDown, TrendingUp } from "lucide-react";
 import { Section } from "@/components/app/ui-bits";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { ratioToChange } from "@/lib/counters";
 
 /** Loop de aprendizado: o que funcionou nos posts publicados alimenta o próximo roteiro da Nina. */
 export function LearningsCard({ businessId }: { businessId: Id<"businesses"> }) {
@@ -36,7 +37,9 @@ export function LearningsCard({ businessId }: { businessId: Id<"businesses"> }) 
           </div>
           <div className="bg-muted/60 rounded-xl p-3">
             <p className="font-display text-2xl">{data.whatsappClicks.toLocaleString("pt-BR")}</p>
-            <p className="text-muted-foreground text-xs">cliques no WhatsApp</p>
+            <p className="text-muted-foreground text-xs">cliques no WhatsApp{data.simulated ? " (simulado)" : ""}</p>
+            {/* Medido no link rastreado: nunca somado ao número acima. */}
+            <p className="text-basil mt-1 text-[11px] font-medium">{data.realWhatsappClicks.toLocaleString("pt-BR")} cliques reais (link rastreado)</p>
           </div>
         </div>
       )}
@@ -53,10 +56,20 @@ export function LearningsCard({ businessId }: { businessId: Id<"businesses"> }) 
               ) : (
                 <TrendingDown className="text-destructive mt-0.5 size-4 shrink-0" aria-label="funcionou menos" />
               )}
-              {l.text}
+              <span>
+                {l.text}
+                {/* 0,3x da média = ≈70% abaixo (não "66%"): a variação vem direto da razão. */}
+                {ratioToChange(l.lift) && <span className="text-muted-foreground"> · {ratioToChange(l.lift)} da média</span>}
+              </span>
             </li>
           ))}
         </ul>
+      )}
+      {data.bestHours.length > 0 && (
+        <p className="text-muted-foreground mt-3 text-xs">
+          Instagram real: seus posts das {data.bestHours.map((h) => `${h}h`).join(" e ")} engajam mais — o agendamento prioriza esses
+          horários.
+        </p>
       )}
     </Section>
   );

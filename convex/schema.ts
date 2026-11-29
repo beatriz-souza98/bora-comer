@@ -1,5 +1,9 @@
+import { authTables } from "@convex-dev/auth/server";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { aspectValidator, slideValidator } from "./lib/slides";
+import { growthTables } from "./tables/growth";
+import { opsTables } from "./tables/ops";
 
 export const sourceValidator = v.union(
   v.literal("google"),
@@ -29,7 +33,55 @@ const take = v.object({
   overlay: v.string(),
 });
 
+// Papéis: ver convex/lib/permissions.ts (capacidades de cada um).
+export const roleValidator = v.union(
+  v.literal("dono"),
+  v.literal("equipe"),
+  v.literal("marketing"),
+  v.literal("atendimento"),
+  v.literal("operacao"),
+  v.literal("leitura"),
+  v.literal("convidado"),
+);
+
 export default defineSchema({
+  // Convex Auth: users, sessões, contas, códigos de verificação, refresh tokens e rate limit.
+  ...authTables,
+
+  // Quem pode ver/mexer em qual negócio. Toda função pública passa por convex/lib/tenancy.
+  memberships: defineTable({
+    userId: v.id("users"),
+    businessId: v.id("businesses"),
+    role: roleValidator,
+    createdAt: v.number(),
+    // WhatsApp do membro (E.164 só dígitos, ex.: 5541999990000): o copiloto no WhatsApp reconhece a pessoa por ele.
+    phone: v.optional(v.string()),
+  })
+    .index("by_user", ["userId"])
+    .index("by_business_user", ["businessId", "userId"])
+    .index("by_phone", ["phone"]),
+
+  // Convites da tela Equipe: quem entrar pelo link mágico com este e-mail vira membro com o papel indicado.
+  invites: defineTable({
+    businessId: v.id("businesses"),
+    email: v.string(),
+    role: roleValidator,
+    phone: v.optional(v.string()),
+    invitedBy: v.id("users"),
+    createdAt: v.number(),
+    acceptedAt: v.optional(v.number()),
+  })
+    .index("by_business", ["businessId"])
+    .index("by_email", ["email"]),
+
+  // Envios de link mágico (teto por e-mail e global — ver convex/authLimits).
+  authEmailSends: defineTable({
+    email: v.string(),
+    at: v.number(),
+  })
+    .index("by_email", ["email", "at"])
+    .index("by_at", ["at"]),
+
   businesses: defineTable({
     slug: v.string(),
     name: v.string(),
@@ -48,7 +100,17 @@ export default defineSchema({
     }),
     goal: v.string(),
     reportEmail: v.optional(v.string()),
-  }).index("by_slug", ["slug"]),
+    // Place ID do Google (resolvido pela Text Search ou colado pelo dono).
+    placeId: v.optional(v.string()),
+    // Publicação automática no Instagram real ao chegar o horário (padrão desligado: o dono clica "Publicar agora").
+    autoPublish: v.optional(v.boolean()),
+    // Tenant da demo pública (só sessões anônimas entram; recriado por seed.resetDemo).
+    isDemo: v.optional(v.boolean()),
+    createdBy: v.optional(v.id("users")),
+    createdAt: v.optional(v.number()),
+  })
+    .index("by_slug", ["slug"])
+    .index("by_demo", ["isDemo"]),
 
   competitors: defineTable({
     businessId: v.id("businesses"),
@@ -82,9 +144,22 @@ export default defineSchema({
     analyzed: v.boolean(),
     replyDraft: v.optional(v.string()),
     replyStatus: v.optional(v.union(v.literal("rascunho"), v.literal("aprovada"))),
+    // Como o sinal chegou: "google_places_api", "apify:<ator>", "instagram_graph" ou "seed" (exemplo).
+    collectedVia: v.optional(v.string()),
+    // Chave de deduplicação da fonte (id da avaliação/comentário ou hash data+texto).
+    externalId: v.optional(v.string()),
+    // Alerta de avaliação negativa (agente B): false na primeira coleta de uma fonte (backfill); indefinido = não elegível.
+    alertEligible: v.optional(v.boolean()),
+    // SLA e aprovação em lote (agente B): quem aprovou, quando, em qual lote, e o estado anterior (desfazer).
+    approvedAt: v.optional(v.number()),
+    approvedBy: v.optional(v.id("users")),
+    approvalBatchId: v.optional(v.string()),
+    prevReply: v.optional(v.object({ draft: v.optional(v.string()), status: v.optional(v.string()) })),
   })
     .index("by_business", ["businessId", "date"])
-    .index("by_business_analyzed", ["businessId", "analyzed"]),
+    .index("by_business_analyzed", ["businessId", "analyzed"])
+    .index("by_business_external", ["businessId", "externalId"])
+    .index("by_business_batch", ["businessId", "approvalBatchId"]),
 
   insights: defineTable({
     businessId: v.id("businesses"),
@@ -95,6 +170,8 @@ export default defineSchema({
     evidence: v.array(v.id("signals")),
     metric: v.optional(v.string()),
     createdAt: v.number(),
+    // Trava anti-promessa/acusação (agente A): o que foi ajustado no texto do LLM (só rótulos, nunca o texto removido).
+    guard: v.optional(v.object({ flags: v.array(v.string()), fix: v.string() })),
   }).index("by_business", ["businessId", "createdAt"]),
 
   trends: defineTable({
@@ -132,6 +209,25 @@ export default defineSchema({
     insightId: v.optional(v.id("insights")),
     trendId: v.optional(v.id("trends")),
     createdAt: v.number(),
+    // Checklist imersivo (opcionais: planos antigos continuam válidos).
+    steps: v.optional(v.array(v.object({ text: v.string(), done: v.boolean() }))),
+    estMinutes: v.optional(v.number()),
+    why: v.optional(v.string()),
+    expectedImpact: v.optional(v.string()),
+    delegateTo: v.optional(
+      v.union(v.literal("lia"), v.literal("nina"), v.literal("davi"), v.literal("theo"), v.literal("radar"), v.literal("vera"), v.null()),
+    ),
+    completedAt: v.optional(v.number()),
+    // Agente A: trava (o que foi ajustado) e ordem de serviço ligada (actions.replace não apaga a ação).
+    guard: v.optional(v.object({ flags: v.array(v.string()), fix: v.string() })),
+    workOrderId: v.optional(v.id("workOrders")),
+    // "Fazer por mim": quando o agente entregou e onde ver o resultado (o botão vira link).
+    delegatedAt: v.optional(v.number()),
+    delegateHref: v.optional(v.string()),
+    // Diário do dia (convex/diary): a ação usou o que o dono anotou hoje → "baseado no diário de hoje".
+    usedDiary: v.optional(v.boolean()),
+    // "Fazer por mim" de um convidado da demo (roteiro privado dele): o link só aparece para ele.
+    delegatedByUserId: v.optional(v.id("users")),
   }).index("by_business", ["businessId", "priority"]),
 
   media: defineTable({
@@ -150,7 +246,11 @@ export default defineSchema({
     scenes: v.optional(v.array(v.object({ start: v.number(), end: v.number(), description: v.string(), score: v.number() }))),
     error: v.optional(v.string()),
     createdAt: v.number(),
-  }).index("by_business", ["businessId", "createdAt"]),
+    // Biblioteca por visitante: só quando quem subiu é convidado da demo (mídia privada dele).
+    uploaderUserId: v.optional(v.id("users")),
+  })
+    .index("by_business", ["businessId", "createdAt"])
+    .index("by_storage", ["storageId"]),
 
   posts: defineTable({
     businessId: v.id("businesses"),
@@ -168,6 +268,17 @@ export default defineSchema({
     scheduledFor: v.number(),
     deadline: v.optional(v.number()),
     rationale: v.string(),
+    // Ids do playbook (convex/lib/playbook) que a Nina declarou ter usado no roteiro.
+    principles: v.optional(v.array(v.string())),
+    // Por que a Nina escolheu este formato (funil: Reels alcançam, carrossel/foto engajam).
+    formatPlan: v.optional(
+      v.object({
+        objective: v.union(v.literal("alcance"), v.literal("engajamento"), v.literal("venda")),
+        reason: v.string(),
+        suggestions: v.array(v.string()),
+        trialReel: v.boolean(),
+      }),
+    ),
     status: v.union(
       v.literal("rascunho"),
       v.literal("aprovacao"),
@@ -186,6 +297,9 @@ export default defineSchema({
     publishedAt: v.optional(v.number()),
     publishMode: v.optional(v.union(v.literal("simulado"), v.literal("instagram"))),
     igMediaId: v.optional(v.string()),
+    // Editor do Estúdio: slides com foto real + camadas de texto (convex/lib/slides).
+    slides: v.optional(v.array(slideValidator)),
+    aspect: v.optional(aspectValidator),
     // Desempenho pós-publicação: Instagram Insights (real) ou simulado na demo, sempre rotulado.
     metrics: v.optional(
       v.object({
@@ -200,6 +314,17 @@ export default defineSchema({
       }),
     ),
     createdAt: v.number(),
+    // JPEGs dos slides gerados no navegador ao aprovar (1 → IMAGE, 2+ → CAROUSEL na Graph API).
+    slideImages: v.optional(v.array(v.id("_storage"))),
+    // Trava de publicação (lib/guards): motivo mostrado no card; o post volta para aprovação.
+    publishBlock: v.optional(v.object({ reason: v.string(), at: v.number() })),
+    // Idempotência: container criado na Graph API ANTES do media_publish. Numa nova tentativa, confere
+    // se ele já foi publicado (status + mídias recentes) em vez de publicar de novo.
+    publishAttempt: v.optional(v.object({ key: v.string(), at: v.number(), creationId: v.string(), contentKey: v.optional(v.string()) })),
+    // Biblioteca por visitante: post criado por convidado da demo só aparece para ele.
+    createdByUserId: v.optional(v.id("users")),
+    // Diário do dia (convex/diary): o roteiro usou o que o dono anotou hoje → "baseado no diário de hoje".
+    usedDiary: v.optional(v.boolean()),
   }).index("by_business", ["businessId", "createdAt"]),
 
   agentRuns: defineTable({
@@ -284,11 +409,15 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_business", ["businessId", "createdAt"]),
 
-  // Orçamento diário de chamadas caras (LLM/Firecrawl) — protege a demo pública.
+  // Orçamento diário de chamadas caras (LLM/Firecrawl) por negócio. Linhas antigas sem businessId
+  // (orçamento global de antes do multi-tenant) ficam inertes.
   usage: defineTable({
     day: v.string(),
     units: v.number(),
-  }).index("by_day", ["day"]),
+    businessId: v.optional(v.id("businesses")),
+  })
+    .index("by_day", ["day"])
+    .index("by_business_day", ["businessId", "day"]),
 
   reports: defineTable({
     businessId: v.id("businesses"),
@@ -299,4 +428,260 @@ export default defineSchema({
     error: v.optional(v.string()),
     createdAt: v.number(),
   }).index("by_business", ["businessId", "createdAt"]),
+
+  // Copiloto Boca: conversas do dono com o assistente (function calling sobre os dados do app).
+  // Cada conversa é de um usuário dentro de um negócio (convidados da demo não leem a conversa uns dos outros).
+  chatThreads: defineTable({
+    businessId: v.id("businesses"),
+    userId: v.optional(v.id("users")),
+    title: v.string(),
+    summary: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    // Canal da conversa: sem campo = web; "whatsapp" = a resposta também é entregue no WhatsApp (convex/whatsapp).
+    channel: v.optional(v.literal("whatsapp")),
+  })
+    .index("by_business", ["businessId", "updatedAt"])
+    .index("by_business_user", ["businessId", "userId", "updatedAt"]),
+
+  chatMessages: defineTable({
+    threadId: v.id("chatThreads"),
+    role: v.union(v.literal("user"), v.literal("assistant"), v.literal("tool")),
+    content: v.string(),
+    status: v.union(v.literal("pendente"), v.literal("gerando"), v.literal("ok"), v.literal("erro")),
+    toolCalls: v.optional(
+      v.array(
+        v.object({
+          name: v.string(),
+          args: v.string(),
+          resultSummary: v.optional(v.string()),
+          status: v.union(
+            v.literal("ok"),
+            v.literal("erro"),
+            v.literal("aguardando_confirmacao"),
+            v.literal("confirmada"),
+            v.literal("recusada"),
+          ),
+        }),
+      ),
+    ),
+    // Ação de escrita proposta pelo modelo; só executa quando o dono confirma (args em JSON).
+    // Depois de confirmada/cancelada, o cartão fica na conversa com o resultado (outcome) e desativado.
+    pendingAction: v.optional(
+      v.object({
+        tool: v.string(),
+        args: v.string(),
+        label: v.string(),
+        outcome: v.optional(
+          v.object({
+            status: v.union(v.literal("confirmada"), v.literal("recusada"), v.literal("erro")),
+            message: v.string(),
+            at: v.number(),
+          }),
+        ),
+      }),
+    ),
+    // Perguntas de continuação clicáveis (determinísticas, a partir das ferramentas usadas).
+    suggestions: v.optional(v.array(v.string())),
+    createdAt: v.number(),
+  }).index("by_thread", ["threadId", "createdAt"]),
+
+  // Trabalho assíncrono disparado por uma confirmação no copiloto (Nina, agente, coleta, Vera): liga o
+  // pedido à conversa para o resultado (ou a falha) voltar como mensagem do assistente, e responde
+  // "e aí, ficou pronto?" pelo estado real (ferramenta pedidos_recentes).
+  copilotJobs: defineTable({
+    businessId: v.id("businesses"),
+    userId: v.id("users"),
+    threadId: v.id("chatThreads"),
+    // Ferramenta confirmada e os argumentos já validados (JSON).
+    tool: v.string(),
+    args: v.string(),
+    // Para o dono: "roteiro da Nina: “noite de tecnologia”", "Lia (escuta)".
+    label: v.string(),
+    status: v.union(v.literal("rodando"), v.literal("ok"), v.literal("erro")),
+    // Resultado em linguagem de dono (o mesmo texto da mensagem de retorno).
+    result: v.optional(v.string()),
+    postId: v.optional(v.id("posts")),
+    createdAt: v.number(),
+    finishedAt: v.optional(v.number()),
+  })
+    .index("by_business", ["businessId", "createdAt"])
+    .index("by_thread", ["threadId", "createdAt"]),
+
+  // Copiloto no WhatsApp (convex/whatsapp): cada mensagem recebida (idempotência pelo wamid e rate limit
+  // por telefone). Não guarda o conteúdo da mensagem, só o mínimo para o processamento agendado.
+  whatsappInbound: defineTable({
+    wamid: v.string(),
+    phone: v.string(), // wa_id exatamente como o WhatsApp mandou (a resposta vai para ele)
+    type: v.string(),
+    // Só o necessário para processar (texto/legenda/id da mídia/id do botão); apagado depois.
+    payload: v.optional(v.string()),
+    // na_fila: chegou enquanto o copiloto ainda respondia a anterior; o payload guarda só o texto até a vez dela.
+    status: v.union(v.literal("recebida"), v.literal("processada"), v.literal("limitada"), v.literal("erro"), v.literal("na_fila")),
+    at: v.number(),
+  })
+    .index("by_wamid", ["wamid"])
+    .index("by_phone", ["phone", "at"]),
+
+  // Sessão por telefone: qual negócio/usuário/conversa está ativo e quando o usuário escreveu por último
+  // (janela de 24h da Meta para mensagens livres).
+  // Link de prévia que o WhatsApp manda: abre o Reel no celular (sem login) e deixa gerar o MP4 lá.
+  // O token é o segredo (aleatório, 48 h); só dá acesso a UM post e a enviar o vídeo dele.
+  previewLinks: defineTable({
+    token: v.string(),
+    businessId: v.id("businesses"),
+    postId: v.id("posts"),
+    userId: v.id("users"),
+    expiresAt: v.number(),
+    uploads: v.number(),
+    createdAt: v.number(),
+  })
+    .index("by_token", ["token"])
+    .index("by_post_user", ["postId", "userId"]),
+
+  whatsappSessions: defineTable({
+    phone: v.string(),
+    userId: v.optional(v.id("users")),
+    businessId: v.optional(v.id("businesses")),
+    threadId: v.optional(v.id("chatThreads")),
+    lastInboundAt: v.number(),
+    // Mensagem que chegou antes da escolha do negócio (reprocessada depois da escolha).
+    pendingInboundId: v.optional(v.id("whatsappInbound")),
+    // Avisos que não se repetem a cada mensagem (número não cadastrado, limite de mensagens).
+    unknownNoticeAt: v.optional(v.number()),
+    limitNoticeAt: v.optional(v.number()),
+  })
+    .index("by_phone", ["phone"])
+    .index("by_thread", ["threadId"]),
+
+  // Registro dos envios (sem o token; texto só como prévia curta). "fora_da_janela" = não enviado (24h).
+  whatsappOutbound: defineTable({
+    phone: v.string(),
+    kind: v.string(),
+    status: v.union(v.literal("enviada"), v.literal("fora_da_janela"), v.literal("erro"), v.literal("desligado")),
+    preview: v.string(),
+    wamid: v.optional(v.string()),
+    error: v.optional(v.string()),
+    // Último aviso da Meta: sent, delivered, read ou failed (com o motivo em `error`).
+    delivery: v.optional(v.string()),
+    at: v.number(),
+  })
+    .index("by_phone", ["phone", "at"])
+    .index("by_wamid", ["wamid"]),
+
+  // Chaves de API por negócio, cifradas com AES-GCM (INTEGRATIONS_KEY). Nunca voltam ao cliente.
+  integrations: defineTable({
+    businessId: v.id("businesses"),
+    provider: v.union(v.literal("google_places"), v.literal("apify"), v.literal("instagram"), v.literal("firecrawl"), v.literal("ifood")),
+    cipherText: v.optional(v.string()),
+    iv: v.optional(v.string()),
+    last4: v.optional(v.string()),
+    status: v.union(v.literal("ok"), v.literal("erro"), v.literal("pendente")),
+    lastSyncAt: v.optional(v.number()),
+    lastError: v.optional(v.string()),
+    config: v.optional(
+      v.object({
+        placeId: v.optional(v.string()),
+        igUserId: v.optional(v.string()),
+        reclameAquiSlug: v.optional(v.string()),
+        ifoodUrl: v.optional(v.string()),
+      }),
+    ),
+    updatedAt: v.number(),
+  })
+    .index("by_business", ["businessId"])
+    .index("by_business_provider", ["businessId", "provider"]),
+
+  // Cada sincronização de fonte real (Places, Apify, Instagram, PageSpeed).
+  ingestRuns: defineTable({
+    businessId: v.id("businesses"),
+    provider: v.string(),
+    status: v.union(v.literal("rodando"), v.literal("ok"), v.literal("erro")),
+    fetched: v.number(),
+    inserted: v.number(),
+    error: v.optional(v.string()),
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()),
+  }).index("by_business", ["businessId", "startedAt"]),
+
+  // Nota e volume por canal a cada coleta, para mostrar a evolução da reputação.
+  reputationSnapshots: defineTable({
+    businessId: v.id("businesses"),
+    source: v.string(),
+    rating: v.number(),
+    count: v.number(),
+    scale: v.optional(v.number()),
+    collectedVia: v.string(),
+    at: v.number(),
+  }).index("by_business", ["businessId", "at"]),
+
+  // SEO local: checklist do perfil no Google + PageSpeed do site.
+  seoChecks: defineTable({
+    businessId: v.id("businesses"),
+    score: v.number(),
+    items: v.array(v.object({ key: v.string(), label: v.string(), ok: v.boolean(), detail: v.string(), weight: v.number() })),
+    website: v.optional(v.string()),
+    pageSpeed: v.optional(v.object({ performance: v.union(v.number(), v.null()), seo: v.union(v.number(), v.null()) })),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+  }).index("by_business", ["businessId", "createdAt"]),
+
+  // Analytics do Instagram (Graph API): uma foto da conta por sincronização. Só dados reais — sem chave, nada é gravado.
+  socialSnapshots: defineTable({
+    businessId: v.id("businesses"),
+    at: v.number(),
+    username: v.optional(v.string()),
+    followers: v.number(),
+    // Janela de 28 dias (account insights, metric_type=total_value).
+    reach: v.number(),
+    engaged: v.number(),
+    interactions: v.number(),
+    // false quando a API não liberou os insights da conta (permissão instagram_manage_insights): números acima ficam 0 e a tela mostra "—".
+    accountInsightsOk: v.boolean(),
+    mediaAnalyzed: v.number(),
+    byFormat: v.object({
+      reel: v.object({ count: v.number(), avgReach: v.number(), avgInteractions: v.number() }),
+      carrossel: v.object({ count: v.number(), avgReach: v.number(), avgInteractions: v.number() }),
+      foto: v.object({ count: v.number(), avgReach: v.number(), avgInteractions: v.number() }),
+    }),
+    byHour: v.array(v.object({ hour: v.number(), avgInteractions: v.number(), count: v.number() })),
+    topMedia: v.array(
+      v.object({
+        id: v.string(),
+        permalink: v.optional(v.string()),
+        caption: v.string(),
+        format: v.union(v.literal("reel"), v.literal("carrossel"), v.literal("foto")),
+        reach: v.number(),
+        interactions: v.number(),
+        at: v.number(),
+      }),
+    ),
+    warnings: v.optional(v.array(v.string())),
+  }).index("by_business", ["businessId", "at"]),
+
+  // Agente B: links rastreados, alertas e lotes de aprovação (convex/tables/growth.ts).
+  ...growthTables,
+
+  // Agente A: ordens de serviço operacionais (convex/tables/ops.ts).
+  ...opsTables,
+
+  // Diário do dia (convex/diary): o que o dono contou hoje (voz ou texto) alimenta Nina, Maya e o copiloto.
+  // Nunca guarda áudio: o arquivo é apagado logo depois da transcrição. Convidado da demo: só ele vê as dele.
+  diaryEntries: defineTable({
+    businessId: v.id("businesses"),
+    userId: v.id("users"),
+    text: v.string(),
+    kind: v.union(v.literal("voz"), v.literal("texto")),
+    tags: v.object({
+      disponivel: v.array(v.string()),
+      acabou: v.array(v.string()),
+      eventos: v.array(v.string()),
+      clima: v.optional(v.string()),
+    }),
+    day: v.string(), // "2026-11-28" em Brasília
+    createdAt: v.number(),
+    expiresAt: v.number(),
+  })
+    .index("by_business_day", ["businessId", "day", "createdAt"])
+    .index("by_business_expires", ["businessId", "expiresAt"]),
 });

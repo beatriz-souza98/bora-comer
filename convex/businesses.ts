@@ -1,7 +1,10 @@
+import { getAuthUserId } from "@convex-dev/auth/server";
 import { v } from "convex/values";
-import { internalQuery, mutation, query } from "./_generated/server";
-import type { Doc } from "./_generated/dataModel";
-import { requireAdmin } from "./lib/protect";
+import type { GenericDatabaseReader } from "convex/server";
+import { internalQuery, query } from "./_generated/server";
+import type { DataModel, Doc, Id } from "./_generated/dataModel";
+import { profileTextOf } from "./lib/instagram";
+import { membershipOf, tenantMutation, viewerOf, visibleToViewer } from "./lib/tenancy";
 
 export type BusinessContext = {
   business: Doc<"businesses">;
@@ -16,13 +19,30 @@ export type BusinessContext = {
 
 export const DEMO_SLUG = "bora-comer";
 
+/** Ofertas que o dono cadastrou (mesma fonte da Nina, da publicação e da trava do plano), lidas do banco. */
+export async function profileTextFor(db: GenericDatabaseReader<DataModel>, businessId: Id<"businesses">): Promise<string> {
+  const business = await db.get(businessId);
+  if (!business) return "";
+  const knowledge = await db
+    .query("knowledge")
+    .withIndex("by_business", (q) => q.eq("businessId", businessId))
+    .collect();
+  return profileTextOf(business, knowledge);
+}
+
+/** Negócio pelo slug (padrão: a demo) — só se quem pergunta for membro dele; senão null. */
 export const bySlug = query({
   args: { slug: v.optional(v.string()) },
-  handler: async (ctx, { slug }) =>
-    ctx.db
+  handler: async (ctx, { slug }) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) return null;
+    const business = await ctx.db
       .query("businesses")
       .withIndex("by_slug", (q) => q.eq("slug", slug ?? DEMO_SLUG))
-      .unique(),
+      .unique();
+    if (!business) return null;
+    return (await membershipOf(ctx, userId, business._id))?.business ?? null;
+  },
 });
 
 export const get = internalQuery({
@@ -34,10 +54,9 @@ export const get = internalQuery({
   },
 });
 
-export const update = mutation({
+export const update = tenantMutation({
+  perm: "negocio_editar",
   args: {
-    businessId: v.id("businesses"),
-    adminToken: v.optional(v.string()),
     patch: v.object({
       name: v.optional(v.string()),
       niche: v.optional(v.string()),
@@ -50,8 +69,7 @@ export const update = mutation({
       ctas: v.optional(v.object({ whatsapp: v.optional(v.string()), ifood: v.optional(v.string()), instagram: v.optional(v.string()) })),
     }),
   },
-  handler: async (ctx, { businessId, patch, adminToken }) => {
-    requireAdmin(adminToken);
+  handler: async (ctx, { businessId, patch }) => {
     // Esses campos entram no prompt dos agentes: limitamos tamanho para conter abuso.
     const clip = (t: string | undefined, n: number) => (t === undefined ? undefined : t.slice(0, n));
     await ctx.db.patch(
@@ -95,10 +113,14 @@ export const context = internalQuery({
       .query("trends")
       .withIndex("by_business", (q) => q.eq("businessId", businessId))
       .collect();
-    const media = await ctx.db
-      .query("media")
-      .withIndex("by_business", (q) => q.eq("businessId", businessId))
-      .collect();
+    // Biblioteca por visitante: o agente só usa a mídia compartilhada + a de quem pediu (sem identidade, só a compartilhada).
+    const viewer = await viewerOf(ctx);
+    const media = (
+      await ctx.db
+        .query("media")
+        .withIndex("by_business", (q) => q.eq("businessId", businessId))
+        .collect()
+    ).filter((m) => visibleToViewer(m.uploaderUserId, viewer));
     const knowledge = await ctx.db
       .query("knowledge")
       .withIndex("by_business", (q) => q.eq("businessId", businessId))
@@ -107,7 +129,8 @@ export const context = internalQuery({
       .query("posts")
       .withIndex("by_business", (q) => q.eq("businessId", businessId))
       .order("desc")
-      .take(40);
+      .take(40)
+      .then((rows) => rows.filter((p) => visibleToViewer(p.createdByUserId, viewer)));
     return { business, competitors, signals, insights, trends, media, knowledge, posts };
   },
 });

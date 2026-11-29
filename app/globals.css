@@ -18,6 +18,23 @@
   scrollbar-gutter: stable;
 }
 
+/* Área de toque mínima de 44×44 em telas de toque, sem mudar o tamanho visual do controle. */
+@utility touch-hit {
+  position: relative;
+
+  @media (pointer: coarse) {
+    &::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+    }
+  }
+}
+
 :root {
   --background: #fff9f7;
   --foreground: #352039;
@@ -56,6 +73,22 @@
   --mustard: #ffc44e;
   --basil: #087f6c;
   --paper: #fff9f7;
+  /* Cor de cada área do app (ícone, aba ativa, etiqueta do título): ajuda a saber onde se está.
+     --area-*: sobre fundo claro (contraste AA); --area-*-bright: sobre a lateral escura. */
+  --area-hoje: #a16207;
+  --area-hoje-bright: #f2c14e;
+  --area-reputacao: #c2410c;
+  --area-reputacao-bright: #f0794a;
+  --area-conteudo: #be185d;
+  --area-conteudo-bright: #f472b6;
+  --area-encontrado: #2f7d4f;
+  --area-encontrado-bright: #4cc383;
+  --area-plano: #6d4fc2;
+  --area-plano-bright: #a78bfa;
+  --area-copiloto: #1d6fa5;
+  --area-copiloto-bright: #60b4ec;
+  --area-ajustes: #6b5d52;
+  --area-ajustes-bright: #b9aca1;
 }
 
 @theme inline {
@@ -101,6 +134,13 @@
   --color-mustard: var(--mustard);
   --color-basil: var(--basil);
   --color-paper: var(--paper);
+  --color-area-hoje: var(--area-hoje);
+  --color-area-reputacao: var(--area-reputacao);
+  --color-area-conteudo: var(--area-conteudo);
+  --color-area-encontrado: var(--area-encontrado);
+  --color-area-plano: var(--area-plano);
+  --color-area-copiloto: var(--area-copiloto);
+  --color-area-ajustes: var(--area-ajustes);
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
@@ -116,6 +156,8 @@ body {
 }
 html {
   scroll-behavior: smooth;
+  /* A largura não pula entre telas com e sem barra de rolagem. */
+  scrollbar-gutter: stable;
 }
 
 ::selection {
@@ -128,57 +170,46 @@ html {
     linear-gradient(165deg, #371d45 0%, #2c1838 72%, #24142f 100%);
 }
 
-.surface-card {
+.surface-card,
+.indicator-card {
   border-color: #f2e2e5;
   box-shadow: 0 12px 38px -28px rgb(70 31 55 / 0.27), 0 2px 9px rgb(70 31 55 / 0.025);
 }
 
-.stat-card {
+.indicator-card {
   position: relative;
   overflow: hidden;
-  border: 1px solid #f2e2e5;
-  background: #fff;
-  box-shadow: 0 12px 38px -28px rgb(70 31 55 / 0.28);
 }
 
-.stat-card::before {
+.indicator-card::before {
   position: absolute;
-  content: "";
   top: 0;
   right: 0;
   left: 0;
   height: 4px;
-  background: var(--stat-accent, #f05357);
+  content: "";
+  background: var(--indicator-accent, #f05357);
 }
 
-.stat-card[data-accent="sun"] { --stat-accent: #ffbf47; }
-.stat-card[data-accent="mint"] { --stat-accent: #16a58b; }
-.stat-card[data-accent="purple"] { --stat-accent: #9f6cb1; }
-.stat-card[data-accent="rose"] { --stat-accent: #ff8a91; }
+.indicator-card:nth-child(6n + 2) { --indicator-accent: #ffc44e; }
+.indicator-card:nth-child(6n + 3) { --indicator-accent: #14947c; }
+.indicator-card:nth-child(6n + 4) { --indicator-accent: #9868bb; }
+.indicator-card:nth-child(6n + 5) { --indicator-accent: #ff958c; }
+.indicator-card:nth-child(6n + 6) { --indicator-accent: #70aadb; }
 
 .today-card {
-  border: 1px solid #f0e0e2;
+  border-color: #f0e0e2;
   background: linear-gradient(155deg, #fff 52%, #fff5ee 100%);
   box-shadow: 0 14px 35px -27px rgb(73 33 54 / 0.4);
+  transition: transform 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
 }
 
+.today-card:nth-child(2) { background: linear-gradient(155deg, #fff 52%, #ecfbf6 100%); }
+.today-card:nth-child(3) { background: linear-gradient(155deg, #fff 52%, #fff8e8 100%); }
 .today-card:hover {
   transform: translateY(-3px);
   border-color: #f8b8ae;
   box-shadow: 0 19px 34px -24px rgb(73 33 54 / 0.27);
-}
-
-.today-card[data-variant="mint"] {
-  background: linear-gradient(155deg, #fff 52%, #ecfbf6 100%);
-}
-
-.today-card[data-variant="sun"] {
-  background: linear-gradient(155deg, #fff 52%, #fff8e8 100%);
-}
-
-.today-card[data-variant="alert"] {
-  background: linear-gradient(155deg, #fff 44%, #fff1f0 100%);
-  border-color: #ffc8c5;
 }
 
 .dashboard-hero {
@@ -189,29 +220,51 @@ html {
   box-shadow: 0 22px 45px -25px rgb(199 51 79 / 0.36);
 }
 
-.dashboard-hero::before,
 .dashboard-hero::after {
   position: absolute;
-  content: "";
-  pointer-events: none;
+  top: -180px;
+  right: -45px;
+  width: 340px;
+  height: 340px;
   border: 1px solid rgb(255 255 255 / 0.22);
   border-radius: 50%;
-}
-
-.dashboard-hero::before {
-  width: 360px;
-  height: 360px;
-  top: -225px;
-  right: -60px;
   background: rgb(255 255 255 / 0.08);
+  content: "";
+  pointer-events: none;
 }
 
-.dashboard-hero::after {
-  width: 280px;
-  height: 280px;
-  bottom: -236px;
-  left: 31%;
-  background: rgb(255 207 151 / 0.13);
+/*
+ * Foco de teclado visível em tudo que é clicável: contorno sólido de 2 px (o anel padrão era fino
+ * e a 50% de opacidade, quase invisível no fundo creme). Fora de camada de propósito, para valer
+ * também sobre os "outline-none" dos componentes. Campos de texto mantêm o próprio anel.
+ */
+:where(
+  a[href],
+  button,
+  summary,
+  select,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [role="switch"],
+  [role="checkbox"],
+  [role="radio"],
+  input[type="checkbox"],
+  input[type="radio"],
+  [tabindex]:not([tabindex="-1"])
+):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+:where(.bg-sidebar) :focus-visible {
+  outline-color: var(--sidebar-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
 }
 
 .font-display {
@@ -264,11 +317,71 @@ html {
   .rise-in {
     animation: none;
   }
-  .today-card:hover { transform: none; }
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
+}
+
+/* Entrada em sequência dos filhos (cards de uma grade); some com "reduzir movimento". */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.stagger > * {
+  animation: rise-in 0.35s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+.stagger > *:nth-child(2) {
+  animation-delay: 40ms;
+}
+.stagger > *:nth-child(3) {
+  animation-delay: 80ms;
+}
+.stagger > *:nth-child(4) {
+  animation-delay: 120ms;
+}
+.stagger > *:nth-child(5) {
+  animation-delay: 160ms;
+}
+.stagger > *:nth-child(n + 6) {
+  animation-delay: 200ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  .stagger > * {
+    animation: none;
+  }
+}
+
+/* Cada área do app expõe --area/--area-bright para quem estiver dentro dela (menu, abas, título). */
+[data-section="hoje"] {
+  --area: var(--area-hoje);
+  --area-bright: var(--area-hoje-bright);
+}
+[data-section="reputacao"] {
+  --area: var(--area-reputacao);
+  --area-bright: var(--area-reputacao-bright);
+}
+[data-section="conteudo"] {
+  --area: var(--area-conteudo);
+  --area-bright: var(--area-conteudo-bright);
+}
+[data-section="encontrado"] {
+  --area: var(--area-encontrado);
+  --area-bright: var(--area-encontrado-bright);
+}
+[data-section="plano"] {
+  --area: var(--area-plano);
+  --area-bright: var(--area-plano-bright);
+}
+[data-section="copiloto"] {
+  --area: var(--area-copiloto);
+  --area-bright: var(--area-copiloto-bright);
+}
+[data-section="ajustes"] {
+  --area: var(--area-ajustes);
+  --area-bright: var(--area-ajustes-bright);
 }

@@ -708,7 +708,7 @@ export default function OfficePixel({
 }: {
   agents: AgentState[];
   selected: AgentKey | null;
-  onSelect: (key: AgentKey | null) => void;
+  onSelect: (key: AgentKey) => void;
   reducedMotion: boolean;
 }) {
   const working = agents.filter((agent) => agent.status === "rodando").length;

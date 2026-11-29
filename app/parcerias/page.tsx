@@ -7,23 +7,23 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app/app-shell";
 import { Section } from "@/components/app/ui-bits";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/convex/_generated/api";
 import type { Doc } from "@/convex/_generated/dataModel";
+import { errorMessage } from "@/lib/errors";
 
 export default function ParceriasPage() {
   return (
     <AppShell
       title="Parcerias locais"
-      subtitle="Microinfluenciadores do seu bairro e nicho, e um convite de collab pronto: experiência real na casa, #publi visível e só as ofertas que você cadastrou."
+      subtitle="Criadores de conteúdo do seu bairro que combinam com você, com um convite pronto para mandar."
     >
       {(business) => <Partners business={business} />}
     </AppShell>
   );
 }
 
-function errMsg(error: unknown) {
-  return (error as { data?: string }).data ?? (error as Error).message;
-}
+const errMsg = (error: unknown) => errorMessage(error);
 
 function Partners({ business }: { business: Doc<"businesses"> }) {
   const creators = useQuery(api.parcerias.list, { businessId: business._id });
@@ -33,7 +33,7 @@ function Partners({ business }: { business: Doc<"businesses"> }) {
     <div className="space-y-6">
       <Section
         title="Quem combina com você"
-        hint="Ordenado por afinidade com o público e o bairro. Sem pesquisa web configurada, mostramos perfis fictícios de exemplo."
+        hint="Ordenado por afinidade: quanto o público, o bairro e o tipo de conteúdo do criador combinam com o seu negócio (100% = combina muito). Sem pesquisa web configurada, mostramos perfis fictícios de exemplo."
         action={
           <Button
             variant="outline"
@@ -55,10 +55,14 @@ function Partners({ business }: { business: Doc<"businesses"> }) {
         }
       >
         {creators === undefined ? (
-          <div className="bg-muted h-40 animate-pulse rounded-xl" />
+          <div className="grid gap-4 md:grid-cols-2" aria-busy="true" aria-label="Carregando criadores">
+            {Array.from({ length: 2 }, (_, i) => (
+              <Skeleton key={i} className="h-40 rounded-xl" />
+            ))}
+          </div>
         ) : creators.length === 0 ? (
           <div className="text-muted-foreground grid place-items-center rounded-xl border-2 border-dashed py-10 text-center text-sm">
-            <Users className="mb-2 size-6" />O Theo procura criadores de comida da sua cidade que falam com o seu público.
+            <Users className="mb-2 size-6" />O Theo procura criadores de conteúdo da sua cidade que falam com o seu público.
           </div>
         ) : (
           <div className="grid gap-4 md:grid-cols-2">
@@ -79,6 +83,7 @@ function Partners({ business }: { business: Doc<"businesses"> }) {
 function CreatorCard({ creator }: { creator: Doc<"creators"> }) {
   const write = useAction(api.parcerias.writeBrief);
   const dismiss = useMutation(api.parcerias.dismiss);
+  const restore = useMutation(api.parcerias.restore);
   const [busy, setBusy] = useState(false);
   return (
     <article className="rise-in rounded-xl border p-4">
@@ -92,13 +97,26 @@ function CreatorCard({ creator }: { creator: Doc<"creators"> }) {
             {creator.handle} · {creator.platform} · {creator.followers} seguidores
           </p>
         </div>
-        <span className="text-ember text-sm font-semibold tabular-nums" title="Afinidade">
-          {Math.round(creator.fit * 100)}%
+        <span
+          className="text-right leading-tight"
+          title="Afinidade: quanto o público, o bairro e o tipo de conteúdo do criador combinam com o seu negócio"
+        >
+          <span className="text-ember block text-sm font-semibold tabular-nums">{Math.round(creator.fit * 100)}%</span>
+          <span className="text-muted-foreground block text-[10px]">afinidade</span>
         </span>
         <button
           aria-label={`Descartar ${creator.name}`}
-          className="text-muted-foreground hover:text-foreground p-1"
-          onClick={() => dismiss({ id: creator._id })}
+          className="text-muted-foreground hover:text-foreground touch-hit rounded-md p-1"
+          onClick={async () => {
+            try {
+              await dismiss({ id: creator._id });
+              toast(`${creator.name} saiu da lista`, {
+                action: { label: "Desfazer", onClick: () => void restore({ id: creator._id }).catch((e) => toast.error(errMsg(e))) },
+              });
+            } catch (error) {
+              toast.error(errMsg(error));
+            }
+          }}
         >
           <X className="size-4" />
         </button>
@@ -128,7 +146,7 @@ function CreatorCard({ creator }: { creator: Doc<"creators"> }) {
           <Button
             size="xs"
             variant="outline"
-            className="mt-2"
+            className="touch-hit mt-2"
             onClick={async () => {
               await navigator.clipboard.writeText(creator.brief!);
               toast.success("Convite copiado — envie pelo direct do criador");

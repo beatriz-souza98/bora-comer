@@ -1,0 +1,293 @@
+// Inventário de funções públicas: TODA função exposta ao cliente passa por um wrapper de tenancy
+// (convex/lib/tenancy) — a não ser as poucas da allowlist, que fazem a própria verificação.
+// Se este teste falhar, você criou um `query(`/`mutation(`/`action(` cru ou mudou o papel exigido:
+// use tenantQuery/tenantMutation/tenantAction (com businessId) ou docQuery/docMutation/docAction (com o id
+// de um documento do tenant) e atualize a tabela abaixo de propósito.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { describe, expect, it } from "vitest";
+
+const ROOT = join(__dirname, "..", "convex");
+
+/** Funções públicas cruas permitidas (verificam login/membership por conta própria). */
+const RAW_ALLOWLIST = new Set([
+  "tenancy.me",
+  "tenancy.myBusinesses",
+  "tenancy.joinDemo",
+  "tenancy.createBusiness",
+  "businesses.bySlug", // devolve o negócio só para membros (null caso contrário)
+  "seed.resetDemo", // ops: ADMIN_TOKEN obrigatório (falha fechada)
+  "preview.get", // link de prévia do WhatsApp: o token aleatório (48 h) é a permissão, só daquele post
+  "preview.uploadUrl", // idem + teto de envios por link + orçamento do dia
+  "preview.saveVideo", // idem: só grava o vídeo do Reel daquele post
+]);
+
+/**
+ * HTTP actions permitidas (além das rotas do Convex Auth). Não têm usuário: cada uma exige o segredo
+ * compartilhado LINKS_SECRET (só no servidor da Vercel e no Convex), falha fechada sem ele e só chama
+ * funções internas que devolvem o destino do link — nunca dados do negócio.
+ */
+const HTTP_ALLOWLIST = new Set([
+  "linksHttp.recordClickHttp", // POST /clicks/record: conta o clique do /r/<code> (visitante já vem em hash)
+  "linksHttp.previewHttp", // GET /clicks/preview: nome público + mensagem, só para link ativo do tenant demo
+  // Webhook do WhatsApp (Meta): sem LINKS_SECRET, cada um tem a própria guarda (ver WEBHOOK_GUARDS).
+  "whatsappHttp.whatsappVerifyHttp", // GET /whatsapp/webhook: só devolve o hub.challenge com o verify token certo
+  "whatsappHttp.whatsappWebhookHttp", // POST /whatsapp/webhook: só aceita corpo assinado (X-Hub-Signature-256)
+]);
+// Rotas do router de topo (o webhook do WhatsApp tem GET e POST no mesmo caminho).
+const HTTP_ROUTES = ["/clicks/record", "/clicks/preview", "/whatsapp/webhook", "/whatsapp/webhook"];
+/** Guarda obrigatória no começo das HTTP actions que não usam o LINKS_SECRET. */
+const WEBHOOK_GUARDS: Record<string, string> = {
+  "whatsappHttp.whatsappVerifyHttp": "verifyHandshake(",
+  "whatsappHttp.whatsappWebhookHttp": "if (!(await verifySignature(raw",
+};
+
+import { ROLE_CAPABILITIES, type Capability } from "../convex/lib/permissions";
+
+/** read = qualquer membro (sem `perm`); uma capacidade = a função declara `perm: "<capacidade>"`. */
+type Access = "read" | Capability | "authed" | "raw" | "http";
+
+/**
+ * Classificação de todas as funções públicas. read/write = qualquer membro (convidado da demo incluso;
+ * as caras consomem o orçamento do negócio); staff = dono + equipe; owner = só o dono;
+ * authed = só login (sem negócio); raw = allowlist acima.
+ */
+const CLASSIFICATION: Record<string, Access> = {
+  "businesses.bySlug": "raw",
+  "businesses.update": "negocio_editar",
+  "knowledge.list": "read",
+  "knowledge.add": "conhecimento_editar",
+  "knowledge.remove": "conhecimento_editar",
+  "actions.list": "read",
+  "actions.toggle": "acoes_gerir",
+  "actions.toggleStep": "acoes_gerir",
+  "actions.delegate": "acoes_gerir",
+  "competitors.list": "read",
+  "maya.startCycle": "agentes_rodar",
+  "maya.runAgent": "agentes_rodar",
+  "nina.createPost": "conteudo_criar",
+  "media.generateUploadUrl": "authed",
+  "media.create": "midia_enviar",
+  "media.list": "read",
+  "media.count": "read",
+  "media.remove": "midia_apagar",
+  "media.reanalyze": "midia_enviar",
+  "signals.list": "read",
+  "signals.stats": "read",
+  "signals.approveReply": "avaliacoes_responder",
+  "copilot.threads": "read",
+  "copilot.messages": "read",
+  "copilot.send": "copiloto_usar",
+  "copilot.confirmAction": "authed",
+  "ingest/store.reputation": "read",
+  "ingest/store.recentRuns": "read",
+  "ingest/store.latestSeo": "read",
+  "trends.list": "read",
+  "trends.dismiss": "conteudo_criar",
+  "trends.restore": "conteudo_criar",
+  "seed.resetDemo": "raw",
+  "ingest/sync.runAll": "coleta_rodar",
+  "ingest/sync.runProvider": "coleta_rodar",
+  "insights.list": "read",
+  "impact.workSaved": "read",
+  "instagram.latest": "read",
+  "instagram.setAutoPublish": "conteudo_publicar",
+  "instagram.syncNow": "coleta_rodar",
+  "parcerias.list": "read",
+  "parcerias.dismiss": "conteudo_criar",
+  "parcerias.restore": "conteudo_criar",
+  "parcerias.discover": "agentes_rodar",
+  "parcerias.writeBrief": "conteudo_criar",
+  "runs.recent": "read",
+  "reports.list": "read",
+  "reports.sendNow": "negocio_editar",
+  "posts.list": "read",
+  "posts.updateDraft": "conteudo_criar",
+  "posts.saveSlides": "conteudo_criar",
+  "posts.approve": "conteudo_publicar",
+  "posts.reject": "conteudo_publicar",
+  "posts.publishNow": "conteudo_publicar",
+  "posts.setSlideImages": "conteudo_publicar",
+  "posts.setVideoRender": "conteudo_criar",
+  "posts.learningsFor": "read",
+  "integrations.status": "authed",
+  "integrations.saveCredential": "integracoes_gerir",
+  "integrations.connections": "read",
+  "integrations.disconnect": "integracoes_gerir",
+  "vera.latest": "read",
+  "vera.start": "agentes_rodar",
+  "vera.addToPlan": "acoes_gerir",
+  "tenancy.me": "raw",
+  "tenancy.myBusinesses": "raw",
+  "tenancy.joinDemo": "raw",
+  "tenancy.createBusiness": "raw",
+  // Ordens de serviço (agente A): o convidado da demo opera a OS (a demo não tem dono); "verificada" é
+  // conferida no handler (canTransition: dono, ou convidado só na demo); reevaluateNow só roda na demo.
+  "workOrders.list": "read",
+  "workOrders.get": "read",
+  "workOrders.createFromAction": "acoes_gerir",
+  "workOrders.setStatus": "acoes_gerir",
+  "workOrders.toggleStep": "acoes_gerir",
+  "workOrders.reevaluateNow": "agentes_rodar",
+  "links.ensureForPost": "conteudo_criar",
+  "links.createForAction": "acoes_gerir",
+  "links.ensureBio": "conteudo_criar", // handler exige dono fora da demo (a demo não tem dono)
+  "links.setActive": "integracoes_gerir",
+  "links.list": "read",
+  "links.stats": "read",
+  "signals.approveBatch": "avaliacoes_responder",
+  "signals.undoBatch": "avaliacoes_responder", // handler: só o autor do lote ou o dono, em até 10 min
+  "signals.sla": "read",
+  "alerts.open": "read",
+  "alerts.dismiss": "avaliacoes_responder",
+  "alerts.getSettings": "integracoes_gerir",
+  "alerts.saveSettings": "integracoes_gerir",
+  "alerts.simulateNegative": "avaliacoes_responder", // handler exige o tenant demo (isDemo) + 1 a cada 3 min
+  // Diário do dia (copiloto): qualquer membro anota; o convidado da demo só vê/apaga as próprias anotações
+  // (filtro no handler). O áudio custa 1 unidade e é apagado logo depois da transcrição.
+  "diary.today": "read",
+  "diary.add": "diario_escrever",
+  "diary.remove": "diario_escrever",
+  "diary.generateAudioUploadUrl": "copiloto_usar",
+  "diary.transcribe": "copiloto_usar",
+  "team.list": "read", // e-mails e telefones dos outros só para o dono
+  "team.invite": "membros_gerir",
+  "team.cancelInvite": "membros_gerir",
+  "team.setRole": "membros_gerir",
+  "team.remove": "membros_gerir",
+  "team.setPhone": "read", // handler: o próprio WhatsApp, ou o dono edita o de qualquer um
+  "preview.get": "raw",
+  "preview.uploadUrl": "raw",
+  "preview.saveVideo": "raw",
+  "linksHttp.recordClickHttp": "http",
+  "linksHttp.previewHttp": "http",
+  "whatsappHttp.whatsappVerifyHttp": "http",
+  "whatsappHttp.whatsappWebhookHttp": "http",
+};
+
+const TENANT_WRAPPERS = ["tenantQuery", "tenantMutation", "tenantAction", "docQuery", "docMutation", "docAction"];
+const AUTHED_WRAPPERS = ["authedQuery", "authedMutation"];
+// Wrapper local derivado de docMutation (posts.ts): `const postMutation = docMutation("posts", "postId")`.
+const LOCAL_ALIASES: Record<string, string> = { postMutation: "docMutation" };
+
+function files(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) return name === "_generated" || name === "lib" ? [] : files(full);
+    return name.endsWith(".ts") ? [full] : [];
+  });
+}
+
+type Found = { key: string; wrapper: string; roles: string | null; perm: string | null };
+
+function scan(): Found[] {
+  const out: Found[] = [];
+  for (const file of files(ROOT)) {
+    const mod = relative(ROOT, file).replace(/\.ts$/, "").replace(/\\/g, "/");
+    const src = readFileSync(file, "utf8");
+    const re = /export const (\w+) = (\w+)\(/g;
+    for (const m of src.matchAll(re)) {
+      const [, name, builder] = m;
+      if (builder.startsWith("internal")) continue;
+      const wrapper = LOCAL_ALIASES[builder] ?? builder;
+      const known = ["query", "mutation", "action", "httpAction", ...TENANT_WRAPPERS, ...AUTHED_WRAPPERS];
+      if (!known.includes(wrapper)) continue;
+      // Papel exigido: `roles: X` logo no começo da definição (antes de `handler`).
+      const body = src.slice(m.index!, src.indexOf("handler", m.index!));
+      const roles = /roles:\s*(\w+)/.exec(body)?.[1] ?? null;
+      const perm = /perm:\s*"(\w+)"/.exec(body)?.[1] ?? null;
+      out.push({ key: `${mod}.${name}`, wrapper, roles, perm });
+    }
+  }
+  return out;
+}
+
+describe("inventário multi-tenant das funções públicas", () => {
+  const found = scan();
+
+  it("encontra as funções públicas (sanidade do scanner)", () => {
+    expect(found.length).toBeGreaterThanOrEqual(60);
+  });
+
+  it("nenhuma query/mutation/action crua fora da allowlist", () => {
+    const raw = found.filter((f) => ["query", "mutation", "action"].includes(f.wrapper) && !RAW_ALLOWLIST.has(f.key));
+    expect(raw.map((f) => f.key)).toEqual([]);
+  });
+
+  it("nenhum httpAction fora da allowlist (protegidos por segredo)", () => {
+    expect(found.filter((f) => f.wrapper === "httpAction" && !HTTP_ALLOWLIST.has(f.key)).map((f) => f.key)).toEqual([]);
+    for (const key of HTTP_ALLOWLIST) {
+      const [mod, name] = key.split(".");
+      const src = readFileSync(join(ROOT, `${mod}.ts`), "utf8");
+      const body = src.slice(src.indexOf(`export const ${name} = httpAction(`));
+      // Toda HTTP action da allowlist passa pela checagem do segredo (ou da assinatura) antes de qualquer coisa.
+      if (WEBHOOK_GUARDS[key]) {
+        const head = body.slice(0, 500);
+        expect(head).toContain(WEBHOOK_GUARDS[key]);
+        // Nada de banco antes da guarda.
+        expect(head.indexOf("ctx.run")).toSatisfy((i: number) => i === -1 || i > head.indexOf(WEBHOOK_GUARDS[key]));
+      } else {
+        expect(body.slice(0, 200)).toContain("if (!authorized(req))");
+      }
+    }
+  });
+
+  it("toda função pública está classificada (e só as que existem)", () => {
+    const keys = found.map((f) => f.key).sort();
+    expect(keys).toEqual(Object.keys(CLASSIFICATION).sort());
+  });
+
+  it("o wrapper e o papel batem com a classificação", () => {
+    const mismatches: string[] = [];
+    for (const f of found) {
+      const access = CLASSIFICATION[f.key];
+      const tenant = TENANT_WRAPPERS.includes(f.wrapper);
+      const ok =
+        access === "raw"
+          ? RAW_ALLOWLIST.has(f.key)
+          : access === "http"
+            ? f.wrapper === "httpAction" && HTTP_ALLOWLIST.has(f.key)
+            : access === "authed"
+              ? AUTHED_WRAPPERS.includes(f.wrapper)
+              : access === "read"
+                ? tenant && f.perm === null && (f.roles === null || f.roles === "ANY_ROLE")
+                : tenant && f.roles === null && f.perm === access;
+      if (!ok) mismatches.push(`${f.key}: ${f.wrapper} roles=${f.roles} esperado=${access}`);
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  it("toda capacidade usada existe no contrato de permissões", () => {
+    const known = new Set(Object.values(ROLE_CAPABILITIES).flatMap((set) => [...set]));
+    const unknown = found.filter((f) => f.perm && !known.has(f.perm as Capability)).map((f) => `${f.key}: ${f.perm}`);
+    expect(unknown).toEqual([]);
+  });
+
+  it("só os módulos da allowlist importam os builders crus do Convex", () => {
+    const allowed = new Set(["tenancy.ts", "businesses.ts", "seed.ts", "preview.ts", "lib/tenancy.ts"]);
+    const all = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const full = join(dir, name);
+        if (statSync(full).isDirectory()) return name === "_generated" ? [] : all(full);
+        return name.endsWith(".ts") ? [full] : [];
+      });
+    const offenders: string[] = [];
+    for (const file of all(ROOT)) {
+      const rel = relative(ROOT, file).replace(/\\/g, "/");
+      const src = readFileSync(file, "utf8");
+      for (const m of src.matchAll(/import\s*\{([^}]*)\}\s*from\s*"[./]*_generated\/server"/g)) {
+        const names = m[1].split(",").map((n) => n.trim().replace(/^type\s+/, ""));
+        if (names.some((n) => ["query", "mutation", "action"].includes(n)) && !allowed.has(rel)) offenders.push(rel);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("o router HTTP de topo só registra o Convex Auth e as rotas da allowlist", () => {
+    const http = readFileSync(join(ROOT, "http.ts"), "utf8");
+    expect(http).toContain("auth.addHttpRoutes(http)");
+    const paths = [...http.matchAll(/http\.route\(\{\s*path:\s*"([^"]+)"/g)].map((m) => m[1]);
+    expect(paths.sort()).toEqual([...HTTP_ROUTES].sort());
+    expect(http.match(/http\.route\(/g)?.length ?? 0).toBe(HTTP_ROUTES.length);
+  });
+});

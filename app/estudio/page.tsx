@@ -1,446 +1,249 @@
 "use client";
 
-import { useMutation, useQuery } from "convex/react";
-import {
-  AlertCircle,
-  AlertTriangle,
-  CalendarClock,
-  Check,
-  Film,
-  ImageIcon,
-  Loader2,
-  Music2,
-  RotateCw,
-  Send,
-  Trash2,
-  Upload,
-  X,
-  CalendarPlus,
-  Download,
-} from "lucide-react";
-import { useId, useRef, useState } from "react";
-import { toast } from "sonner";
+import { useQuery } from "convex/react";
+import { CalendarDays, Clapperboard, ImagePlus, Inbox, Lightbulb } from "lucide-react";
+import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 import { AppShell } from "@/components/app/app-shell";
 import { CreatePostButton } from "@/components/app/create-post-button";
 import { LearningsCard } from "@/components/app/learnings-card";
-import { ReelPlayer } from "@/components/app/reel-player";
-import { Section } from "@/components/app/ui-bits";
+import { useProfileText } from "@/components/studio/guard-chips";
+import { PostItem } from "@/components/studio/post-card";
+import type { IgState, PostRow } from "@/components/studio/post-meta";
+import { StudioCalendar } from "@/components/studio/studio-calendar";
+import { StudioLibrary } from "@/components/studio/studio-library";
+import { bucketWeek, weekStart } from "@/components/studio/week-grid";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/convex/_generated/api";
 import type { Doc } from "@/convex/_generated/dataModel";
-import { formatDateTime, formatDecimal } from "@/lib/agents";
-import { downloadPostIcs, downloadPostText } from "@/lib/export-post";
-import { cn } from "@/lib/utils";
 
 export default function EstudioPage() {
   return (
     <AppShell
       title="Estúdio"
-      subtitle="Sem comida feita por IA. Você sobe fotos e vídeos reais da casa; a Nina assiste, cataloga, escolhe os melhores trechos, roteiriza, legenda e agenda. Nada sai sem a sua aprovação."
+      subtitle="Nada gerado por IA. Você sobe fotos e vídeos reais da casa; a Nina assiste, cataloga, escolhe os melhores trechos, roteiriza, legenda e agenda. Nada sai sem a sua aprovação."
     >
-      {(business) => <Studio business={business} />}
+      {(business) => (
+        // useSearchParams (?aba=, ?post=) pede Suspense para a página poder ser pré-renderizada.
+        <Suspense fallback={null}>
+          <Studio business={business} />
+        </Suspense>
+      )}
     </AppShell>
   );
 }
 
+const TABS = ["fila", "calendario", "biblioteca"] as const;
+type Tab = (typeof TABS)[number];
+const isTab = (v: string | null): v is Tab => TABS.includes(v as Tab);
+
 function Studio({ business }: { business: Doc<"businesses"> }) {
   const posts = useQuery(api.posts.list, { businessId: business._id });
+  const ig = useQuery(api.instagram.latest, { businessId: business._id });
+  const mediaCount = useQuery(api.media.count, { businessId: business._id });
+  const profileText = useProfileText(business);
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+
+  // Sem ?aba=: biblioteca vazia abre na Biblioteca (sem mídia real a Nina não roteiriza nada). Decidido
+  // uma vez, na primeira leitura: trocar no meio do envio tiraria o dono da aba onde está subindo.
+  const [defaultTab, setDefaultTab] = useState<Tab | null>(null);
+  if (defaultTab === null && mediaCount !== undefined) setDefaultTab(mediaCount.total === 0 ? "biblioteca" : "fila");
+  const abaParam = searchParams.get("aba");
+  const tab: Tab = isTab(abaParam) ? abaParam : (defaultTab ?? "fila");
+  const openPostId = searchParams.get("post");
+
+  function navigate(next: { aba: Tab; post?: string | null }) {
+    const params = new URLSearchParams(searchParams.toString());
+    params.set("aba", next.aba);
+    if (next.post) params.set("post", next.post);
+    else params.delete("post");
+    router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+  }
+  const setTab = (aba: Tab) => navigate({ aba });
+  const openPost = (id: string | null) => navigate({ aba: tab, post: id });
+
   const pending = posts?.filter((p) => p.status === "aprovacao") ?? [];
-  const others = posts?.filter((p) => (p.status === "agendado" || p.status === "publicado") && p.takes.length > 0) ?? [];
+  const scheduled = (posts?.filter((p) => p.status === "agendado") ?? []).sort((a, b) => a.scheduledFor - b.scheduledFor);
+  const calendarPosts = posts?.filter((p) => p.status === "agendado" || p.status === "publicado") ?? [];
+  // Contagem do Calendário: posts desta semana (agendados e publicados), como a grade abre.
+  const [now] = useState(() => Date.now());
+  const thisWeek = bucketWeek(calendarPosts, weekStart(now)).reduce((s, d) => s + d.items.length, 0);
+  const shared = { business, ig, profileText, openPostId, onOpenPost: openPost };
+
   return (
-    <div className="space-y-6">
-      <Section
-        title="Aguardando sua aprovação"
-        hint="Roteiros da Nina a partir de tendências e insights"
-        action={<CreatePostButton businessId={business._id} label="Novo post livre" />}
-      >
-        {pending.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            Nenhum post esperando. Escolha uma tendência no Radar ou uma ação de conteúdo no Plano.
-          </p>
+    <Tabs value={tab} onValueChange={(v) => isTab(v) && setTab(v)} className="gap-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <TabsList aria-label="Seções do Estúdio" className="h-auto w-full sm:w-fit">
+          <StudioTab value="fila" icon={<Inbox />} label="Fila" count={posts === undefined ? undefined : pending.length} highlight />
+          <StudioTab value="calendario" icon={<CalendarDays />} label="Calendário" count={posts === undefined ? undefined : thisWeek} />
+          <StudioTab value="biblioteca" icon={<ImagePlus />} label="Biblioteca" count={mediaCount?.total} />
+        </TabsList>
+        <div className="ml-auto max-sm:w-full max-sm:[&_button]:min-h-11 max-sm:[&_button]:w-full">
+          <CreatePostButton businessId={business._id} label="Novo post" size="default" />
+        </div>
+      </div>
+
+      <TabsContent value="fila" className="space-y-6">
+        <Queue
+          posts={posts}
+          pending={pending}
+          scheduled={scheduled}
+          libraryEmpty={mediaCount?.total === 0}
+          onGoToLibrary={() => setTab("biblioteca")}
+          {...shared}
+        />
+        <LearningsCard businessId={business._id} />
+      </TabsContent>
+
+      <TabsContent value="calendario">
+        {posts === undefined ? (
+          <Skeleton className="h-72 rounded-2xl" />
         ) : (
-          <div className="space-y-6">
-            {pending.map((p) => (
-              <PostCard key={p._id} post={p} handle={business.ctas.instagram} />
-            ))}
-          </div>
+          <StudioCalendar posts={calendarPosts} onGoToQueue={() => setTab("fila")} {...shared} />
         )}
-      </Section>
-      <LearningsCard businessId={business._id} />
-      <Library business={business} />
-      {others.length > 0 && (
-        <Section title="Calendário" hint="Agendados e publicados">
-          <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
-            {others.map((p) => (
-              <PostCard key={p._id} post={p} handle={business.ctas.instagram} compact />
-            ))}
-          </div>
-        </Section>
-      )}
-    </div>
+      </TabsContent>
+
+      {/* Sempre montada: trocar de aba no meio de um envio não perde o progresso. */}
+      <TabsContent value="biblioteca" forceMount className="data-[state=inactive]:hidden">
+        <StudioLibrary business={business} />
+      </TabsContent>
+    </Tabs>
   );
 }
 
-async function videoDuration(file: File): Promise<number | undefined> {
-  return new Promise((resolve) => {
-    const el = document.createElement("video");
-    el.preload = "metadata";
-    el.onloadedmetadata = () => {
-      resolve(Number.isFinite(el.duration) ? el.duration : undefined);
-      URL.revokeObjectURL(el.src);
-    };
-    el.onerror = () => resolve(undefined);
-    el.src = URL.createObjectURL(file);
-  });
-}
-
-function Library({ business }: { business: Doc<"businesses"> }) {
-  const media = useQuery(api.media.list, { businessId: business._id });
-  const generateUploadUrl = useMutation(api.media.generateUploadUrl);
-  const create = useMutation(api.media.create);
-  const remove = useMutation(api.media.remove);
-  const reanalyze = useMutation(api.media.reanalyze);
-  const input = useRef<HTMLInputElement>(null);
-  const [uploading, setUploading] = useState(0);
-
-  async function upload(files: FileList | null) {
-    if (!files?.length) return;
-    const list = [...files];
-    setUploading(list.length);
-    for (const file of list) {
-      try {
-        if (file.size > 18 * 1024 * 1024) throw new Error(`${file.name}: acima de 18 MB`);
-        const url = await generateUploadUrl();
-        const res = await fetch(url, { method: "POST", headers: { "Content-Type": file.type }, body: file });
-        const { storageId } = await res.json();
-        const durationSec = file.type.startsWith("video/") ? await videoDuration(file) : undefined;
-        await create({ businessId: business._id, storageId, filename: file.name, contentType: file.type, durationSec });
-      } catch (error) {
-        toast.error((error as Error).message);
-      } finally {
-        setUploading((n) => n - 1);
-      }
-    }
-  }
-
+function StudioTab({
+  value,
+  icon,
+  label,
+  count,
+  highlight,
+}: {
+  value: Tab;
+  icon: React.ReactNode;
+  label: string;
+  count?: number;
+  /** Contagem que pede ação (posts esperando aprovação) ganha cor. */
+  highlight?: boolean;
+}) {
   return (
-    <Section
-      title="Biblioteca da casa"
-      hint="Fotos e vídeos reais. A Nina assiste cada arquivo e marca pratos, cenas e qualidade."
-      action={
-        <>
-          <input
-            ref={input}
-            type="file"
-            accept="image/*,video/*"
-            multiple
-            className="hidden"
-            onChange={(e) => upload(e.target.files)}
-            data-testid="media-input"
-          />
-          <Button variant="outline" size="sm" onClick={() => input.current?.click()} disabled={uploading > 0}>
-            {uploading > 0 ? <Loader2 className="animate-spin" /> : <Upload />} {uploading > 0 ? `Enviando ${uploading}…` : "Subir mídia"}
-          </Button>
-        </>
-      }
-    >
-      {media?.length === 0 ? (
-        <button
-          onClick={() => input.current?.click()}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault();
-            void upload(e.dataTransfer.files);
-          }}
-          className="hover:bg-muted/50 grid w-full place-items-center rounded-xl border-2 border-dashed py-12 text-center text-sm"
+    <TabsTrigger value={value} className="min-h-11 px-3 sm:min-h-8">
+      {icon}
+      {label}
+      {count !== undefined && (
+        <span
+          className={
+            highlight && count > 0
+              ? "bg-mustard rounded-full px-1.5 text-xs font-semibold text-stone-900 tabular-nums"
+              : "bg-muted-foreground/15 rounded-full px-1.5 text-xs tabular-nums"
+          }
         >
-          <Upload className="text-muted-foreground mb-2 size-6" />
-          Arraste fotos e vídeos da cozinha, do salão e dos pratos
-          <span className="text-muted-foreground text-xs">Vertical, até 18 MB por arquivo · gravações de celular são perfeitas</span>
-        </button>
-      ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          {media?.map((m) => (
-            <figure key={m._id} className="group bg-card relative overflow-hidden rounded-xl border">
-              <div className="relative aspect-[4/5] bg-stone-900">
-                {m.url &&
-                  (m.kind === "video" ? (
-                    <video src={`${m.url}#t=0.5`} muted playsInline preload="metadata" className="h-full w-full object-cover" />
-                  ) : (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={m.url} alt={m.description ?? m.filename} className="h-full w-full object-cover" />
-                  ))}
-                <span className="absolute top-1.5 left-1.5 rounded bg-black/55 p-1 text-white">
-                  {m.kind === "video" ? <Film className="size-3" /> : <ImageIcon className="size-3" />}
-                </span>
-                {m.quality !== undefined && (
-                  <span className="absolute top-1.5 right-1.5 rounded bg-black/55 px-1.5 py-0.5 text-[10px] text-white">
-                    {m.quality.toFixed(0)}/10
-                  </span>
-                )}
-                {(m.status === "pendente" || m.status === "analisando") && (
-                  <div className="absolute inset-0 grid place-items-center bg-black/50 text-xs text-white">
-                    <span className="flex items-center gap-1.5">
-                      <Loader2 className="size-3.5 animate-spin" /> Nina assistindo…
-                    </span>
-                  </div>
-                )}
-                <div className="absolute right-1.5 bottom-1.5 flex gap-1 group-focus-within:flex sm:hidden sm:group-hover:flex">
-                  <button
-                    className="rounded bg-black/60 p-1.5 text-white"
-                    title="Reanalisar"
-                    aria-label={`Pedir para a Nina reanalisar ${m.filename}`}
-                    onClick={() => reanalyze({ mediaId: m._id })}
-                  >
-                    <RotateCw className="size-3" />
-                  </button>
-                  <button
-                    className="rounded bg-black/60 p-1.5 text-white"
-                    title="Remover"
-                    aria-label={`Remover ${m.filename}`}
-                    onClick={() => remove({ mediaId: m._id })}
-                  >
-                    <Trash2 className="size-3" />
-                  </button>
-                </div>
-              </div>
-              <figcaption className="p-2 text-[11px]">
-                {m.status === "erro" ? (
-                  <span className="text-destructive flex gap-1">
-                    <AlertCircle className="size-3 shrink-0" /> {m.error}
-                  </span>
-                ) : (
-                  <>
-                    <p className="line-clamp-2">{m.description ?? m.filename}</p>
-                    <p className="text-muted-foreground mt-1 line-clamp-2">{m.tags?.join(" · ")}</p>
-                  </>
-                )}
-              </figcaption>
-            </figure>
-          ))}
-        </div>
+          <span className="sr-only">: </span>
+          {count}
+        </span>
       )}
-    </Section>
+    </TabsTrigger>
   );
 }
 
-type PostRow = NonNullable<ReturnType<typeof useQuery<typeof api.posts.list>>>[number];
-
-const STATUS_LABEL: Record<string, string> = {
-  aprovacao: "Aguardando aprovação",
-  agendado: "Agendado",
-  publicado: "Publicado",
-  rejeitado: "Rejeitado",
-  rascunho: "Rascunho",
-};
-
-const ORIGIN_LABEL: Record<string, string> = { tendencia: "Tendência", insight: "Insight", manual: "Livre" };
-const FORMAT_LABEL: Record<string, string> = { reel: "Reel", carrossel: "Carrossel", foto: "Foto" };
-const CHANNEL_LABEL: Record<string, string> = { whatsapp: "WhatsApp", ifood: "iFood", instagram: "Instagram" };
-
-function PostCard({ post, compact, handle }: { post: PostRow; compact?: boolean; handle?: string }) {
-  const approve = useMutation(api.posts.approve);
-  const reject = useMutation(api.posts.reject);
-  const publishNow = useMutation(api.posts.publishNow);
-  const updateDraft = useMutation(api.posts.updateDraft);
-  const [caption, setCaption] = useState(post.caption);
-  const dirty = caption !== post.caption;
-  const [busy, setBusy] = useState(false);
-  const captionId = useId();
-  const warning = post.rationale.trim().startsWith("⚠️");
-
-  async function run(task: () => Promise<unknown>, success?: string) {
-    setBusy(true);
-    try {
-      await task();
-      if (success) toast.success(success);
-    } catch (error) {
-      toast.error((error as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <article className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[110px_1fr] sm:grid-cols-[140px_1fr]" : "md:grid-cols-[240px_1fr]")}>
-      <div>
-        {post.render.status === "pronto" && post.render.url ? (
-          <video src={post.render.url} controls className="mx-auto aspect-[9/16] w-full max-w-[300px] rounded-2xl bg-black" />
-        ) : (
-          <ReelPlayer
-            takes={post.takes}
-            hook={compact ? "" : post.hook}
-            cta={post.cta.text}
-            handle={handle}
-            audio={post.audio.name}
-            compact={compact}
-          />
-        )}
+function Queue({
+  posts,
+  pending,
+  scheduled,
+  libraryEmpty,
+  onGoToLibrary,
+  business,
+  ig,
+  profileText,
+  openPostId,
+  onOpenPost,
+}: {
+  posts: PostRow[] | undefined;
+  pending: PostRow[];
+  scheduled: PostRow[];
+  libraryEmpty: boolean;
+  onGoToLibrary: () => void;
+  business: Doc<"businesses">;
+  ig: IgState;
+  profileText: string;
+  openPostId: string | null;
+  onOpenPost: (id: string | null) => void;
+}) {
+  if (posts === undefined) {
+    return (
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" aria-busy="true" aria-label="Carregando a fila">
+        {Array.from({ length: 4 }, (_, i) => (
+          <Skeleton key={i} className="h-72 rounded-2xl" />
+        ))}
       </div>
-      <div className="min-w-0">
-        <div className="mb-1 flex flex-wrap items-center gap-2 text-xs">
-          <span
-            className={cn(
-              "rounded-full px-2 py-0.5 font-medium",
-              post.status === "publicado"
-                ? "bg-emerald-50 text-emerald-800"
-                : post.status === "agendado"
-                  ? "bg-sky-50 text-sky-800"
-                  : post.status === "rejeitado"
-                    ? "bg-stone-100"
-                    : "bg-amber-50 text-amber-900",
-            )}
-          >
-            {STATUS_LABEL[post.status]}
-            {post.status === "publicado" && post.publishMode === "simulado" && " (simulado)"}
-          </span>
-          <span className="text-muted-foreground">{FORMAT_LABEL[post.format] ?? post.format}</span>
-          <span className="text-muted-foreground">· Origem: {ORIGIN_LABEL[post.origin] ?? post.origin}</span>
-        </div>
-        <h3 className="font-display text-xl leading-tight">{post.title}</h3>
-        {!compact && (
-          <>
-            {!warning && <p className="text-muted-foreground mt-1 text-sm italic">“{post.rationale}”</p>}
-            <div className="mt-3 grid gap-2 text-sm sm:grid-cols-3">
-              <Info label="Gancho (3s)" value={post.hook} />
-              <Info label={`Chamada · ${CHANNEL_LABEL[post.cta.channel.toLowerCase()] ?? post.cta.channel}`} value={post.cta.text} />
-              <Info
-                label="Áudio"
-                value={`${post.audio.kind === "em_alta" ? "Em alta" : post.audio.kind === "original" ? "Original" : "Royalty-free"}: ${post.audio.name}`}
-                icon={<Music2 className="size-3" />}
-              />
+    );
+  }
+  const item = (p: PostRow, variant: "card" | "featured") => (
+    <PostItem
+      key={p._id}
+      post={p}
+      business={business}
+      ig={ig}
+      profileText={profileText}
+      variant={variant}
+      open={openPostId === p._id}
+      onOpenChange={(o) => onOpenPost(o ? p._id : null)}
+    />
+  );
+  return (
+    <>
+      <section aria-labelledby="fila-aprovacao" className="space-y-3">
+        <h2 id="fila-aprovacao" className="font-display text-lg leading-tight">
+          Aguardando sua aprovação
+        </h2>
+        {pending.length === 0 ? (
+          <div className="bg-card grid place-items-center gap-3 rounded-2xl border border-dashed px-5 py-10 text-center">
+            <span className="bg-mustard/20 grid size-12 place-items-center rounded-full" aria-hidden="true">
+              <Clapperboard className="size-6" />
+            </span>
+            <div className="max-w-md">
+              <p className="font-display text-lg">Nenhum post na fila — peça um à Nina</p>
+              <p className="text-muted-foreground mt-1 text-sm">
+                {libraryEmpty
+                  ? "Primeiro suba algumas fotos e vídeos reais da casa. A Nina monta o roteiro só com o que você enviar."
+                  : "Ela escolhe as melhores fotos e vídeos da biblioteca, escreve o roteiro e deixa aqui para você aprovar."}
+              </p>
             </div>
-            <label htmlFor={captionId} className="text-muted-foreground mt-3 block text-xs">
-              Legenda (pode editar antes de aprovar)
-            </label>
-            <textarea
-              id={captionId}
-              value={caption}
-              onChange={(e) => setCaption(e.target.value)}
-              rows={5}
-              className="bg-background focus-visible:ring-ring/40 mt-1 w-full rounded-lg border p-2.5 text-sm outline-none focus-visible:ring-2"
-            />
-            <p className="text-muted-foreground text-xs">{post.hashtags.join(" ")}</p>
-            <div className="text-muted-foreground mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-              <span className="flex items-center gap-1">
-                <CalendarClock className="size-3" /> {formatDateTime(post.scheduledFor)}
-              </span>
-              {post.deadline && <span>prazo da tendência: {formatDateTime(post.deadline)}</span>}
-              <span>
-                {post.takes.length} cortes da biblioteca · {formatDecimal(post.takes.reduce((s, t) => s + (t.end - t.start), 0))} s
-              </span>
+            <div className="flex flex-wrap justify-center gap-2 max-md:[&_a]:min-h-11 max-md:[&_button]:min-h-11">
+              {libraryEmpty ? (
+                <Button className="bg-ember hover:bg-ember/90 text-white" onClick={onGoToLibrary}>
+                  <ImagePlus /> Subir fotos e vídeos
+                </Button>
+              ) : (
+                <CreatePostButton businessId={business._id} label="Pedir um post à Nina" size="default" />
+              )}
+              <Button variant="outline" asChild>
+                <Link href="/tendencias">
+                  <Lightbulb /> Ver ideias
+                </Link>
+              </Button>
             </div>
-          </>
-        )}
-        {compact && (
-          <p className="text-muted-foreground mt-1 text-xs">
-            {post.status === "publicado" && post.publishedAt
-              ? `publicado ${formatDateTime(post.publishedAt)}`
-              : formatDateTime(post.scheduledFor)}
-          </p>
-        )}
-        {compact && post.metrics && (
-          <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-xs">
-            <dt className="text-muted-foreground">Alcance</dt>
-            <dd className="text-right tabular-nums">{post.metrics.reach.toLocaleString("pt-BR")}</dd>
-            <dt className="text-muted-foreground">Curtidas</dt>
-            <dd className="text-right tabular-nums">{post.metrics.likes.toLocaleString("pt-BR")}</dd>
-            <dt className="text-muted-foreground">Salvamentos</dt>
-            <dd className="text-right tabular-nums">{post.metrics.saves.toLocaleString("pt-BR")}</dd>
-            <dt className="text-muted-foreground">Cliques no WhatsApp</dt>
-            <dd className="text-right tabular-nums">{post.metrics.whatsappClicks.toLocaleString("pt-BR")}</dd>
-            {post.metrics.source === "simulado" && (
-              <dd className="text-muted-foreground col-span-2 text-[10px]">métricas simuladas · Instagram não conectado</dd>
-            )}
-          </dl>
-        )}
-        {post.render.status !== "preview" && (
-          <p className={cn("mt-2 text-xs", post.render.status === "erro" ? "text-destructive" : "text-muted-foreground")}>
-            Render {post.render.provider}: {post.render.status} {post.render.error}
-          </p>
-        )}
-        {warning && !compact && (
-          <div role="alert" className="mt-4 flex gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600" aria-hidden="true" />
-            <p>{post.rationale.trim().replace(/^⚠️\s*/, "")}</p>
+          </div>
+        ) : (
+          // Só o primeiro (destaque) monta a prévia ao vivo e toca sozinho; os outros são miniaturas estáticas.
+          <div className="stagger grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {pending.map((p, i) => item(p, i === 0 ? "featured" : "card"))}
           </div>
         )}
-        <div className="mt-4 flex flex-wrap gap-2">
-          {post.status === "aprovacao" && (
-            <>
-              <Button
-                className="bg-basil hover:bg-basil/90 text-white"
-                disabled={busy}
-                onClick={() =>
-                  run(
-                    async () => {
-                      if (dirty) await updateDraft({ postId: post._id, caption });
-                      await approve({ postId: post._id });
-                    },
-                    `Aprovado e agendado para ${formatDateTime(post.scheduledFor)}`,
-                  )
-                }
-              >
-                {busy ? <Loader2 className="animate-spin" /> : <Check />} Aprovar e agendar
-              </Button>
-              {dirty && (
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => run(() => updateDraft({ postId: post._id, caption }), "Legenda salva")}
-                >
-                  Salvar legenda
-                </Button>
-              )}
-              <Button variant="ghost" disabled={busy} onClick={() => run(() => reject({ postId: post._id }), "Post rejeitado")}>
-                <X /> Rejeitar
-              </Button>
-            </>
-          )}
-          {post.status === "agendado" && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => run(() => publishNow({ postId: post._id }), "Publicação enviada")}
-            >
-              {busy ? <Loader2 className="animate-spin" /> : <Send />} Publicar agora
-            </Button>
-          )}
-          {post.takes.length > 0 && (
-            <>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => downloadPostText(post, handle ?? "Bora Comer")}
-                aria-label="Baixar legenda e cortes"
-              >
-                <Download /> Legenda e cortes
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => downloadPostIcs(post, handle ?? "Bora Comer")}
-                aria-label="Adicionar à agenda"
-              >
-                <CalendarPlus /> Agenda (.ics)
-              </Button>
-            </>
-          )}
-        </div>
-      </div>
-    </article>
-  );
-}
+      </section>
 
-function Info({ label, value, icon }: { label: string; value: string; icon?: React.ReactNode }) {
-  return (
-    <div className="bg-muted/60 rounded-lg p-2.5">
-      <p className="text-muted-foreground flex items-center gap-1 text-[11px]">
-        {icon}
-        {label}
-      </p>
-      <p className="mt-0.5 text-sm">{value}</p>
-    </div>
+      {scheduled.length > 0 && (
+        <section aria-labelledby="fila-agendados" className="space-y-3">
+          <h2 id="fila-agendados" className="font-display text-lg leading-tight">
+            Agendados
+          </h2>
+          <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">{scheduled.map((p) => item(p, "card"))}</div>
+        </section>
+      )}
+    </>
   );
 }

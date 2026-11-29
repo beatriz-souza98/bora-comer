@@ -1,6 +1,7 @@
 // Loop de aprendizado: métricas de engajamento por post → o que funcionou → próximo roteiro.
 // Com Instagram conectado, as métricas vêm do Insights; na demo são SIMULADAS de forma
 // determinística (mesmo post → mesmos números) e sempre rotuladas como simuladas.
+import { principleById } from "./playbook/catalog";
 
 export type PostFeatures = {
   id: string;
@@ -11,6 +12,8 @@ export type PostFeatures = {
   hook: string;
   scheduledFor: number;
   takes: number;
+  /** Ids do playbook usados no roteiro (posts antigos não têm). */
+  principles?: string[];
 };
 
 export type Metrics = { reach: number; likes: number; comments: number; saves: number; shares: number; whatsappClicks: number };
@@ -27,7 +30,7 @@ function seeded(id: string): () => number {
 
 const localHour = (ts: number) => new Date(ts - 3 * 3600000).getUTCHours();
 
-/** Simulação com efeitos plausíveis para food (Reels > carrossel > foto, som original, gancho curto, horário nobre). */
+/** Simulação com efeitos plausíveis para pequeno comércio (Reels > carrossel > foto, som original, gancho curto, horário nobre). */
 export function simulateMetrics(p: PostFeatures): Metrics {
   const rnd = seeded(p.id);
   let factor = { reel: 1.7, carrossel: 1.2, foto: 0.8 }[p.format];
@@ -57,12 +60,23 @@ export function engagementRate(m: Metrics): number {
   return (m.likes + m.comments * 2 + m.saves * 3 + m.shares * 3 + m.whatsappClicks * 4) / m.reach;
 }
 
+/** Razão em português simples: 0,3 → "≈70% abaixo da média"; 1,5 → "≈50% acima da média". */
+export function liftLabel(lift: number): string {
+  if (!Number.isFinite(lift)) return "sem comparação";
+  const pct = Math.round(Math.abs(lift - 1) * 100);
+  if (pct < 5) return "na média";
+  return `≈${pct}% ${lift > 1 ? "acima" : "abaixo"} da média`;
+}
+
+/** Fração em "X% das …" (0,66 → "66% das menções"). */
+export const shareLabel = (share: number, of: string) => `${Math.round(share * 100)}% ${of}`;
+
 export type Learning = { text: string; lift: number; n: number; positive: boolean };
 
 const FEATURES: Array<{ label: (v: string) => string; get: (p: PostFeatures) => string }> = [
   { label: (v) => ({ reel: "Reels", carrossel: "Carrosséis", foto: "Fotos" })[v] ?? v, get: (p) => p.format },
   {
-    label: (v) => ({ em_alta: "Áudio em alta", original: "Som original da cozinha", royalty_free: "Música genérica" })[v] ?? v,
+    label: (v) => ({ em_alta: "Áudio em alta", original: "Som original do ambiente", royalty_free: "Música genérica" })[v] ?? v,
     get: (p) => p.audioKind,
   },
   {
@@ -105,6 +119,7 @@ export function learnings(posts: Array<PostFeatures & { metrics: Metrics }>): Le
         });
     }
   }
+  out.push(...principleLearnings(posts, rates, avg));
   const pos = out
     .filter((l) => l.positive)
     .sort((a, b) => b.lift - a.lift)
@@ -114,6 +129,32 @@ export function learnings(posts: Array<PostFeatures & { metrics: Metrics }>): Le
     .sort((a, b) => a.lift - b.lift)
     .slice(0, 2);
   return [...pos, ...neg];
+}
+
+/**
+ * Agrupa por princípio do playbook (um post pode ter vários): média dos posts COM o princípio vs média geral.
+ * Mesma amostra mínima e mesmo limiar das outras características.
+ */
+export function principleLearnings(posts: Array<PostFeatures & { metrics: Metrics }>, rates: number[], avg: number): Learning[] {
+  const groups = new Map<string, number[]>();
+  posts.forEach((p, i) => {
+    for (const id of new Set(p.principles ?? [])) groups.set(id, [...(groups.get(id) ?? []), rates[i]]);
+  });
+  const out: Learning[] = [];
+  for (const [id, rs] of groups) {
+    const principle = principleById(id);
+    // Precisa de ao menos 2 posts com e 2 sem o princípio para comparar.
+    if (!principle || rs.length < 2 || posts.length - rs.length < 2) continue;
+    const lift = rs.reduce((a, b) => a + b, 0) / rs.length / avg;
+    if (lift >= 1.15 || lift <= 0.85)
+      out.push({
+        text: `Posts com "${principle.nome}": engajamento ${lift.toFixed(1).replace(".", ",")}x ${lift >= 1 ? "acima da" : "da"} média (${rs.length} posts)`,
+        lift: Math.round(lift * 100) / 100,
+        n: rs.length,
+        positive: lift >= 1,
+      });
+  }
+  return out;
 }
 
 /** Bloco de contexto da base de conhecimento do dono para os prompts. */

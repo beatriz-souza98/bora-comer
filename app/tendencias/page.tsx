@@ -3,22 +3,34 @@
 import { useMutation, useQuery } from "convex/react";
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
-import { Clock, CloudRain, ExternalLink, Flame, PartyPopper, Search, Sparkles, X } from "lucide-react";
+import { Box, ChevronDown, Clock, CloudRain, ExternalLink, Flame, LayoutGrid, PartyPopper, Search, Sparkles, X } from "lucide-react";
 import { AppShell } from "@/components/app/app-shell";
 import { CreatePostButton } from "@/components/app/create-post-button";
 import { ScoreBar, Section } from "@/components/app/ui-bits";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/convex/_generated/api";
-import type { Doc } from "@/convex/_generated/dataModel";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
 import { KIND_COLOR, KIND_ORDER, KIND_SHORT } from "@/components/three/trend-radar-3d";
 import { use3DSupport } from "@/hooks/use-3d-support";
 import { formatDateTime } from "@/lib/agents";
+import { plural, trendCounts } from "@/lib/counters";
+import { errorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
 
 const TrendRadar3D = dynamic(() => import("@/components/three/trend-radar-3d"), {
   ssr: false,
   loading: () => <div className="text-muted-foreground grid h-full place-items-center text-sm">Ligando o radar…</div>,
 });
+
+/** O que cada nota quer dizer, em uma linha (aparece na legenda e no toque/mouse sobre a barra). */
+const SCORE_HELP = {
+  velocity: ["Velocidade", "quão rápido o assunto está crescendo"],
+  relevance: ["Relevância", "quanto combina com o seu público"],
+  mediaFit: ["Sua mídia", "se você já tem fotos e vídeos para postar sobre isso"],
+  shelfLife: ["Prazo", "quanto tempo ainda vale a pena postar"],
+  safety: ["Segurança", "risco para a marca (100 = sem risco)"],
+} as const;
 
 const KIND = {
   busca: { label: "Busca em alta", icon: Search },
@@ -32,8 +44,8 @@ const KIND = {
 export default function TendenciasPage() {
   return (
     <AppShell
-      title="Radar de tendências"
-      subtitle="Google Trends, datas comerciais, clima, eventos e o que está em alta no nicho. Cada tendência ganha uma nota de relevância, segurança de marca, encaixe com a sua mídia e prazo."
+      title="Ideias"
+      subtitle="O que está em alta agora (buscas, datas, clima, eventos) e vale virar post — com prazo e nota."
     >
       {(business) => <Radar business={business} />}
     </AppShell>
@@ -43,9 +55,34 @@ export default function TendenciasPage() {
 function Radar({ business }: { business: Doc<"businesses"> }) {
   const trends = useQuery(api.trends.list, { businessId: business._id });
   const dismiss = useMutation(api.trends.dismiss);
+  const restore = useMutation(api.trends.restore);
   const active = trends?.filter((t) => t.status !== "descartada") ?? [];
-  const dropped = trends?.filter((t) => t.status === "descartada") ?? [];
+  // Descartadas pelo Radar (regra de segurança) × descartadas por você (escolha sua, sem julgamento).
+  const dropped = trends?.filter((t) => t.status === "descartada" && !t.dismissedByUser) ?? [];
+  const mine = trends?.filter((t) => t.status === "descartada" && t.dismissedByUser) ?? [];
+  const onDismiss = async (trendId: Id<"trends">, label: string) => {
+    try {
+      await dismiss({ trendId });
+      toast(`“${label}” saiu da lista`, {
+        action: {
+          label: "Desfazer",
+          onClick: () => void restore({ trendId }).catch((e) => toast.error(errorMessage(e))),
+        },
+      });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
   const support = use3DSupport();
+  // A lista é o padrão (cada ideia com "Criar post"); o radar 3D é opcional, a um toque (e lembrado se a pessoa escolher).
+  const [view, setView] = useState<"3d" | "lista">("lista");
+  const [touch, setTouch] = useState(false);
+  useEffect(() => {
+    const saved = readView();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- preferência salva só existe no cliente
+    if (saved) setView(saved);
+    setTouch(window.matchMedia("(pointer: coarse)").matches);
+  }, []);
   const [selected, setSelected] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -70,15 +107,53 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
     hoursLeft: (t.deadline - now) / 3600000,
   }));
 
+  const counts = trendCounts(trends ?? []);
+  const can3d = support.ready && support.webgl && Boolean(trends?.length);
+
   return (
     <div className="space-y-6">
-      {support.ready && support.webgl && trends && trends.length > 0 && (
+      {trends && trends.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-muted-foreground text-sm">
+            {plural(counts.active, "tendência para aproveitar agora", "tendências para aproveitar agora")} · {counts.evaluated} avaliadas no
+            total
+          </p>
+          {can3d && (
+            <div className="ml-auto flex rounded-lg border p-0.5" role="group" aria-label="Modo de visualização">
+              {(
+                [
+                  ["lista", "Lista", LayoutGrid],
+                  ["3d", "Radar 3D", Box],
+                ] as const
+              ).map(([key, label, Icon]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setView(key);
+                    saveView(key);
+                  }}
+                  aria-pressed={view === key}
+                  className={cn(
+                    "flex min-h-11 items-center gap-1 rounded-md px-3 text-xs md:min-h-8",
+                    view === key ? "bg-foreground text-background" : "text-muted-foreground",
+                  )}
+                >
+                  <Icon className="size-3.5" aria-hidden="true" /> {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {can3d && view === "3d" && (
         <section className="bg-card overflow-hidden rounded-2xl border">
           <div className="grid lg:grid-cols-[1fr_260px]">
-            <div className="relative h-[380px] sm:h-[440px]">
+            <div className="relative h-[300px] sm:h-[340px]">
               <TrendRadar3D trends={radarTrends} selected={selected} onSelect={setSelected} reducedMotion={support.reducedMotion} />
               <p className="text-muted-foreground pointer-events-none absolute bottom-2 left-3 text-[11px]">
-                Arraste para girar · passe o mouse ou clique num ponto
+                {touch ? "Arraste para girar · toque num ponto" : "Arraste para girar · passe o mouse ou clique num ponto"}
               </p>
             </div>
             <div className="border-t p-5 text-sm lg:border-t-0 lg:border-l">
@@ -128,7 +203,26 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
       )}
 
       {trends !== undefined && active.length === 0 && (
-        <p className="text-muted-foreground text-sm">O Radar ainda não rodou. Clique em “Rodar agentes”.</p>
+        <p className="text-muted-foreground text-sm">O Radar ainda não rodou. Clique em “Atualizar análise”.</p>
+      )}
+
+      {active.length > 0 && (
+        <details className="group bg-card text-muted-foreground rounded-2xl border px-4 py-2 text-xs">
+          <summary className="text-foreground flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-medium sm:min-h-8 [&::-webkit-details-marker]:hidden">
+            O que quer dizer cada nota
+            <ChevronDown
+              className="text-muted-foreground size-4 transition-transform group-open:rotate-180 motion-reduce:transition-none"
+              aria-hidden="true"
+            />
+          </summary>
+          <ul className="grid gap-x-6 gap-y-1 pb-2 sm:grid-cols-2 lg:grid-cols-3">
+            {Object.values(SCORE_HELP).map(([label, help]) => (
+              <li key={label}>
+                <b className="text-foreground">{label}:</b> {help}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -159,13 +253,18 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
               </header>
               <p className="mb-1 text-[15px]">{t.angle}</p>
               <p className="text-muted-foreground mb-3 text-sm">{t.rationale}</p>
-              <div className="mb-3 space-y-1">
-                <ScoreBar label="Velocidade" value={t.scores.velocity} />
-                <ScoreBar label="Relevância" value={t.scores.relevance} />
-                <ScoreBar label="Sua mídia" value={t.scores.mediaFit} />
-                <ScoreBar label="Prazo" value={t.scores.shelfLife} />
-                <ScoreBar label="Segurança" value={t.scores.safety} />
-              </div>
+              {/* As 5 notas ficam a um toque: o cartão mostra a ideia, o porquê e a ação. */}
+              <details className="group mb-3">
+                <summary className="text-muted-foreground hover:text-foreground flex min-h-11 cursor-pointer list-none items-center gap-1 text-xs font-medium md:min-h-7 [&::-webkit-details-marker]:hidden">
+                  Ver as notas
+                  <ChevronDown className="size-3.5 transition-transform group-open:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
+                </summary>
+                <div className="space-y-1 pt-1">
+                  {(Object.keys(SCORE_HELP) as Array<keyof typeof SCORE_HELP>).map((k) => (
+                    <ScoreBar key={k} label={SCORE_HELP[k][0]} hint={SCORE_HELP[k][1]} value={t.scores[k]} />
+                  ))}
+                </div>
+              </details>
               <ul className="text-muted-foreground mb-4 space-y-0.5 text-xs">
                 {t.evidence.map((e, i) => (
                   <li key={i} className="flex gap-1">
@@ -195,14 +294,15 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
                 ) : (
                   <>
                     <button
-                      className="text-muted-foreground hover:text-foreground p-1"
+                      type="button"
+                      className="text-muted-foreground hover:text-foreground hover:bg-muted grid size-11 place-items-center rounded-md md:size-8"
                       title="Descartar"
                       aria-label={`Descartar tendência: ${t.label}`}
-                      onClick={() => dismiss({ trendId: t._id })}
+                      onClick={() => void onDismiss(t._id, t.label)}
                     >
                       <X className="size-4" />
                     </button>
-                    <CreatePostButton businessId={business._id} trendId={t._id} />
+                    <CreatePostButton businessId={business._id} trendId={t._id} label="Criar post" />
                   </>
                 )}
               </footer>
@@ -210,6 +310,25 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
           );
         })}
       </div>
+
+      {mine.length > 0 && (
+        <Section title="Descartadas por você" hint="Você tirou da lista. Mudou de ideia? É só trazer de volta.">
+          <ul className="divide-y text-sm">
+            {mine.map((t) => (
+              <li key={t._id} id={`trend-${t._id}`} className="flex min-w-0 scroll-mt-24 items-center gap-3 py-2">
+                <span className="min-w-0 flex-1 truncate font-medium">{t.label}</span>
+                <button
+                  type="button"
+                  className="text-ember min-h-11 shrink-0 rounded-md px-2 text-xs font-medium hover:underline md:min-h-8"
+                  onClick={() => void restore({ trendId: t._id }).catch((e) => toast.error(errorMessage(e)))}
+                >
+                  Trazer de volta
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
 
       {dropped.length > 0 && (
         <Section title="Ignoradas de propósito" hint="Em alta, mas sem relação com a marca ou arriscadas. Transparência: você vê o porquê.">
@@ -230,4 +349,22 @@ function Radar({ business }: { business: Doc<"businesses"> }) {
       )}
     </div>
   );
+}
+
+// Preferência 3D/Lista: só conveniência deste navegador (sem storage, cai no padrão da tela).
+const VIEW_KEY = "boca:tendencias:view";
+function readView(): "3d" | "lista" | null {
+  try {
+    const v = window.localStorage.getItem(VIEW_KEY);
+    return v === "3d" || v === "lista" ? v : null;
+  } catch {
+    return null;
+  }
+}
+function saveView(v: "3d" | "lista"): void {
+  try {
+    window.localStorage.setItem(VIEW_KEY, v);
+  } catch {
+    // modo privado / storage bloqueado: só não lembra
+  }
 }

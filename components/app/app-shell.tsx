@@ -1,219 +1,347 @@
 "use client";
 
-import { useMutation, useQuery } from "convex/react";
+import { useAuthActions } from "@convex-dev/auth/react";
+import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import {
-  Sparkles,
-  Handshake,
   CalendarCheck,
   Clapperboard,
-  Ear,
-  Flame,
-  LayoutDashboard,
   Loader2,
+  LogOut,
+  MessageCircle,
   MoreHorizontal,
   Play,
+  Plus,
   Settings2,
+  Sparkles,
+  Star,
   Store,
-  Telescope,
+  Sun,
+  X,
+  type LucideIcon,
 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
+import { SignInScreen } from "@/components/app/sign-in-screen";
+import { CopilotLauncher } from "@/components/copilot/copilot-launcher";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { PageSkeleton } from "@/components/app/page-skeleton";
+import { SectionTabs } from "@/components/app/section-tabs";
+import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { api } from "@/convex/_generated/api";
-import type { Doc } from "@/convex/_generated/dataModel";
-import { useBusiness } from "@/hooks/use-business";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
+import { selectBusiness, useMembership, useMyBusinesses } from "@/hooks/use-business";
+import { errorMessage } from "@/lib/errors";
+import { hasLauncher as launcherOn, MOBILE_MAIN, SECTIONS, sectionFor, showsCycle, type SectionKey } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 
-const NAV = [
-  { href: "/", label: "Painel", icon: LayoutDashboard },
-  { href: "/escuta", label: "Escuta", icon: Ear },
-  { href: "/mercado", label: "Mercado", icon: Telescope },
-  { href: "/tendencias", label: "Tendências", icon: Flame },
-  { href: "/visibilidade", label: "Visibilidade em IA", icon: Sparkles },
-  { href: "/parcerias", label: "Parcerias", icon: Handshake },
-  { href: "/plano", label: "Plano da semana", icon: CalendarCheck },
-  { href: "/estudio", label: "Estúdio", icon: Clapperboard },
-  { href: "/configuracoes", label: "Negócio", icon: Settings2 },
-];
+/** Ícone de cada seção do menu (o mapa de rotas e abas mora em lib/nav, sem React). */
+const SECTION_ICON: Record<SectionKey, LucideIcon> = {
+  hoje: Sun,
+  reputacao: Star,
+  conteudo: Clapperboard,
+  encontrado: Sparkles,
+  plano: CalendarCheck,
+  copiloto: MessageCircle,
+  ajustes: Settings2,
+};
 
-const NAV_GROUPS = [
-  { label: "Visão geral", hrefs: ["/", "/escuta", "/mercado", "/tendencias", "/visibilidade"] },
-  { label: "Criar & agir", hrefs: ["/parcerias", "/plano", "/estudio"] },
-  { label: "Seu espaço", hrefs: ["/configuracoes"] },
-];
+const MOBILE_MORE = SECTIONS.filter((s) => !MOBILE_MAIN.includes(s.key));
 
-/** Barra inferior do celular: 4 telas do dia a dia + "Mais". */
-const MOBILE_MAIN = ["/", "/escuta", "/plano", "/estudio"];
-const MOBILE_MORE = NAV.filter((item) => !MOBILE_MAIN.includes(item.href));
-
-function isActive(pathname: string, href: string) {
-  return href === "/" ? pathname === "/" : pathname.startsWith(href);
-}
-
-export function AppShell({
-  title,
-  subtitle,
-  actions,
-  children,
-}: {
+type ShellProps = {
+  /** Título da página (Fraunces). */
   title: string;
+  /** Uma linha de contexto: o que a pessoa encontra aqui. */
   subtitle?: string;
+  /**
+   * A ação principal da página (uma só). Sem ela, as telas de análise mostram "Atualizar análise"
+   * (regra em lib/nav: showsCycle); passando uma, ela ocupa esse lugar.
+   */
   actions?: ReactNode;
   children: (business: Doc<"businesses">) => ReactNode;
-}) {
-  const business = useBusiness();
+};
+
+/**
+ * Portão de login: nada que consulta dados do negócio monta antes da sessão existir (e tudo desmonta
+ * ao sair). Sem sessão, a própria página mostra a tela de entrada — inclusive enquanto o `?code=` do
+ * link mágico é trocado pela sessão, sem redirecionar no meio.
+ */
+export function AppShell(props: ShellProps) {
+  const { isAuthenticated, isLoading } = useConvexAuth();
+  if (isLoading) {
+    return (
+      <div className="text-muted-foreground flex min-h-screen items-center justify-center gap-2 text-sm" role="status">
+        <Loader2 className="size-4 animate-spin" aria-hidden="true" /> Abrindo o Boca a Boca…
+      </div>
+    );
+  }
+  if (!isAuthenticated) return <SignInScreen />;
+  return <AuthedShell {...props} />;
+}
+
+function AuthedShell({ title, subtitle, actions, children }: ShellProps) {
+  const membership = useMembership();
+  const business = membership === undefined ? undefined : (membership?.business ?? null);
   const pathname = usePathname();
+  // Copiloto ocupa a altura da tela: mensagens rolam por dentro e o campo de texto fica sempre à vista.
+  const fill = pathname.startsWith("/copiloto");
+  // Uma ação principal por página: a da própria página ou, nas telas de análise, "Atualizar análise".
+  const showCycle = !fill && !actions && showsCycle(pathname);
+  const currentSection = sectionFor(pathname)?.section;
+  const activeSection = currentSection?.key;
+  const hasLauncher = Boolean(business) && launcherOn(pathname);
 
   return (
-    <div className="flex min-h-screen w-full max-w-full overflow-x-clip">
-      <aside className="app-sidebar text-sidebar-foreground sticky top-0 hidden h-screen w-65 shrink-0 flex-col border-r border-white/10 px-4 py-7 md:flex lg:w-68">
-        <Link href="/" className="mb-10 flex items-center gap-3 px-2" aria-label="Boca a Boca — início">
-          <Image src="/boca-a-boca-mark.svg" alt="" width={49} height={49} priority className="size-12 shrink-0 drop-shadow-lg" />
+    <div className={cn("flex w-full max-w-full overflow-x-clip", fill ? "h-dvh overflow-hidden" : "min-h-screen")}>
+      <a
+        href="#conteudo"
+        className="bg-card text-foreground sr-only z-[60] rounded-md border px-4 py-2 text-sm font-medium shadow-lg focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
+      >
+        Pular para o conteúdo
+      </a>
+      <aside className="app-sidebar text-sidebar-foreground sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-white/10 px-4 py-6 md:flex lg:w-68">
+        <Link href="/" aria-label="Boca a Boca, voltar ao início" className="mb-8 flex items-center gap-3 px-2">
+          <Image src="/boca-a-boca-mark.svg" alt="" width={48} height={48} priority className="size-12 shrink-0 drop-shadow-lg" />
           <span className="min-w-0">
-            <span className="font-display block text-[22px] leading-[1.05] font-bold tracking-tight text-white">Boca a Boca</span>
-            <span className="mt-1 block text-[9px] font-extrabold tracking-[0.2em] text-[#ffcb75] uppercase">Insights que movimentam</span>
+            <span className="font-display block text-[22px] leading-tight font-bold tracking-tight text-white">Boca a Boca</span>
+            <span className="block text-[10px] font-bold tracking-[0.15em] text-[#ffd287] uppercase">Conversas que viram ação</span>
           </span>
         </Link>
-
-        <nav aria-label="Menu principal" className="scrollbar-thin flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto pb-5">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.label}>
-              <p className="mb-2 px-3 text-[10px] font-bold tracking-[0.18em] text-[#c5a9ce] uppercase">{group.label}</p>
-              <div className="flex flex-col gap-1">
-                {NAV.filter((item) => group.hrefs.includes(item.href)).map((item) => {
-                  const active = isActive(pathname, item.href);
-                  return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
-                      aria-current={active ? "page" : undefined}
-                      className={cn(
-                        "group flex min-h-11 items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
-                        active
-                          ? "bg-white/15 text-white shadow-[inset_3px_0_0_#ffc44e]"
-                          : "text-[#e7d9e9] hover:bg-white/10 hover:text-white",
-                      )}
-                    >
-                      <span className={cn("grid size-8 shrink-0 place-items-center rounded-lg transition-colors", active ? "bg-[#ffca60] text-[#48234e]" : "bg-white/5 text-[#dfbfdd] group-hover:bg-white/10")}>
-                        <item.icon className="size-[17px]" aria-hidden="true" />
-                      </span>
-                      {item.label}
-                    </Link>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+        <nav aria-label="Navegação principal" className="scrollbar-thin -mx-1 min-h-0 flex-1 overflow-y-auto px-1">
+          <p className="mb-3 px-3 text-[11px] font-bold tracking-[0.18em] text-[#c7a9d1] uppercase">Seu espaço</p>
+          <ul className="flex flex-col gap-1">
+            {SECTIONS.map((section) => {
+              const active = activeSection === section.key;
+              const Icon = SECTION_ICON[section.key];
+              return (
+                <li key={section.key}>
+                  <Link
+                    href={section.href}
+                    aria-current={active ? "page" : undefined}
+                    data-section={section.key}
+                    className={cn(
+                      "focus-visible:ring-sidebar-ring flex min-h-11 items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition-all duration-200 focus-visible:ring-2 focus-visible:outline-none",
+                      "relative",
+                      active
+                        ? "bg-white/15 text-white shadow-[inset_3px_0_0_var(--area-bright)]"
+                        : "text-[#e2d5e7] hover:bg-white/10 hover:text-white",
+                    )}
+                  >
+                    <span className={cn("grid size-8 shrink-0 place-items-center rounded-lg", active ? "bg-white/15" : "bg-white/5")}>
+                      <Icon className="size-[18px] text-[color:var(--area-bright)]" aria-hidden="true" />
+                    </span>
+                    {section.label}
+                    {section.key === "reputacao" && business && <AlertCount businessId={business._id} />}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
         </nav>
-
-        {business && (
-          <div className="mt-auto rounded-2xl border border-white/15 bg-white/10 p-3.5 shadow-[0_12px_35px_-20px_#0006]">
-            <div className="mb-3 flex items-center gap-2.5">
-              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#ffca60] text-[#452049]">
-                <Store className="size-[19px]" aria-hidden="true" />
+        {business && membership && (
+          <div className="mt-3 shrink-0 rounded-2xl border border-white/15 bg-white/10 p-4 shadow-[0_15px_32px_-22px_#0008]">
+            <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[#e9dbe9]">
+              <span className="grid size-8 place-items-center rounded-lg bg-[#ffd07a] text-[#442248]">
+                <Store className="size-4" aria-hidden="true" />
               </span>
-              <span className="min-w-0">
-                <span className="block text-[10px] font-semibold tracking-[0.1em] text-[#ddc6e2] uppercase">Seu negócio</span>
-                <span className="block truncate text-sm font-semibold text-white">{business.name}</span>
-              </span>
+              {business.isDemo ? "Negócio de exemplo" : "Seu negócio"}
             </div>
-            <div className="text-xs leading-relaxed text-[#e4cfe4]">
-              {business.niche} · {business.neighborhood}, {business.city}
+            <BusinessSwitcher current={business} />
+            <div className="mt-1 text-xs leading-relaxed text-[#dbcadd]">
+              {business.niche}
+              {business.neighborhood ? ` · ${business.neighborhood}` : ""}, {business.city}
             </div>
-            <div className="mt-3 flex items-center gap-1.5 border-t border-white/10 pt-3 text-[11px] font-medium text-[#ffd68d]">
-              <span className="size-1.5 rounded-full bg-[#ffc44e]" /> Ambiente de demonstração
-            </div>
+            {business.isDemo && (
+              <div className="mt-2">
+                <DemoSeal long />
+              </div>
+            )}
+            <AccountActions isDemo={Boolean(business.isDemo)} />
           </div>
         )}
       </aside>
 
-      <main className="min-w-0 flex-1">
-        <div className="app-sidebar text-sidebar-foreground flex items-center gap-2 px-4 py-3 md:hidden">
-          <Link href="/" className="flex min-w-0 items-center gap-2.5" aria-label="Boca a Boca — início">
-            <Image src="/boca-a-boca-mark.svg" alt="" width={36} height={36} priority className="size-9 shrink-0" />
-            <span className="font-display shrink-0 text-xl font-bold tracking-tight text-white">Boca a Boca</span>
+      {/* No celular a coluna reserva a altura da barra inferior quando a página ocupa a tela toda. */}
+      <div className={cn("flex min-w-0 flex-1 flex-col", fill && "min-h-0 pb-14 md:pb-0")}>
+        <div className="app-sidebar text-sidebar-foreground flex shrink-0 items-center gap-2 px-4 py-3 md:hidden">
+          <Link href="/" className="flex min-w-0 items-center gap-2" aria-label="Boca a Boca, voltar ao início">
+            <Image src="/boca-a-boca-mark.svg" alt="" width={34} height={34} priority className="size-9 shrink-0" />
+            <span className="font-display shrink-0 text-lg font-bold tracking-tight text-white">Boca a Boca</span>
           </Link>
           {business && (
             <span className="text-sidebar-foreground/75 ml-auto flex min-w-0 items-center gap-1 text-xs">
               <Store className="size-3.5 shrink-0" aria-hidden="true" />
               <span className="truncate">{business.name}</span>
+              {business.isDemo && <DemoSeal />}
             </span>
           )}
+          <SignOutButton compact label={business?.isDemo ? "Sair da demo" : "Sair"} />
         </div>
-        <header className="flex flex-wrap items-end justify-between gap-5 px-4 pt-7 pb-6 sm:px-6 md:pt-9 md:pb-7 lg:px-10">
-          <div className="min-w-0">
-            <p className="text-ember mb-2 flex items-center gap-1.5 text-[11px] font-extrabold tracking-[0.17em] uppercase">
-              <Sparkles className="size-3.5" aria-hidden="true" /> Sua central de inteligência
-            </p>
-            <h1 className="font-display text-3xl font-semibold tracking-tight sm:text-4xl lg:text-[42px]">{title}<span className="text-ember">.</span></h1>
-            {subtitle && <p className="text-muted-foreground mt-1.5 max-w-2xl text-sm leading-relaxed sm:text-[15px]">{subtitle}</p>}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {actions}
-            {business && <RunCycleButton businessId={business._id} />}
-          </div>
-        </header>
-        <div className="min-w-0 px-4 pb-28 sm:px-6 md:pb-16 lg:px-10">
-          {business === undefined ? (
-            <div className="text-muted-foreground flex items-center gap-2 text-sm">
-              <Loader2 className="size-4 animate-spin" /> Carregando…
+
+        <main
+          id="conteudo"
+          tabIndex={-1}
+          data-section={currentSection?.key}
+          className={cn("min-w-0 flex-1 outline-none", fill && "flex min-h-0 flex-col")}
+        >
+          <header
+            className={cn(
+              "flex flex-wrap items-start justify-between gap-x-4 gap-y-3 px-4 sm:px-6 lg:px-10",
+              fill ? "shrink-0 pt-4 pb-3 md:pt-6 md:pb-4" : "pt-7 pb-5 md:pt-9 md:pb-6",
+            )}
+          >
+            <div className="min-w-0 flex-1 basis-64">
+              {currentSection && currentSection.label !== title && (
+                <p className="mb-1 flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[color:var(--area)] uppercase">
+                  <span className="size-1.5 rounded-full bg-[color:var(--area)]" aria-hidden="true" />
+                  {currentSection.label}
+                </p>
+              )}
+              <h1 className={cn("font-display font-semibold tracking-tight", fill ? "text-2xl md:text-3xl lg:text-4xl" : "text-3xl lg:text-[42px]")}>
+                {title}<span className="text-ember">.</span>
+              </h1>
+              {subtitle && <p className={cn("text-muted-foreground mt-1.5 max-w-2xl text-sm leading-relaxed", fill && "hidden sm:block")}>{subtitle}</p>}
             </div>
-          ) : business === null ? (
-            <EmptyDemo />
-          ) : (
-            children(business)
-          )}
-        </div>
-      </main>
-      <MobileNav pathname={pathname} />
+            {(actions || (business && showCycle)) && (
+              <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+                {actions ?? (business && <RunCycleButton businessId={business._id} />)}
+              </div>
+            )}
+          </header>
+          <SectionTabs className={cn("px-4 sm:px-6 lg:px-10", fill ? "shrink-0 pb-3" : "pb-5 md:pb-6")} />
+          {/* Fundo: barra inferior (~56 px) no celular + espaço para o botão flutuante não cobrir nada (~96 px). */}
+          <div
+            className={cn(
+              "min-w-0 px-4 sm:px-6 lg:px-10",
+              fill ? "flex min-h-0 flex-1 flex-col pb-2 md:pb-6" : hasLauncher ? "pb-40 md:pb-24" : "pb-24 md:pb-16",
+            )}
+          >
+            {business === undefined ? <PageSkeleton /> : business === null ? <NoBusiness /> : children(business)}
+          </div>
+        </main>
+      </div>
+      <MobileNav pathname={pathname} businessId={business?._id} />
+      {hasLauncher && <CopilotLauncher />}
     </div>
   );
 }
 
-function MobileNav({ pathname }: { pathname: string }) {
-  const moreActive = MOBILE_MORE.some((item) => isActive(pathname, item.href));
+/** Alertas de avaliação negativa abertos (badge no item Reputação). */
+function AlertCount({ businessId, compact }: { businessId: Id<"businesses">; compact?: boolean }) {
+  const alerts = useQuery(api.alerts.open, { businessId });
+  const n = alerts?.length ?? 0;
+  if (!n) return null;
+  const text = `${n} ${n === 1 ? "alerta urgente" : "alertas urgentes"}`;
+  return (
+    <span
+      className={cn(
+        "rounded-full bg-red-600 font-semibold text-white tabular-nums",
+        compact ? "absolute top-0.5 right-1/4 min-w-4 px-1 text-center text-[10px] leading-4" : "ml-auto px-1.5 text-[11px]",
+      )}
+      title={text}
+    >
+      <span aria-hidden="true">{n}</span>
+      <span className="sr-only">, {text}</span>
+    </span>
+  );
+}
+
+function MobileNav({ pathname, businessId }: { pathname: string; businessId?: Id<"businesses"> }) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  // Ativo por seção: /tendencias acende Conteúdo, /ordens acende Plano, /mercado acende "Mais".
+  const activeSection = sectionFor(pathname)?.section.key;
+  const moreActive = MOBILE_MORE.some((s) => s.key === activeSection);
   const itemClass = (active: boolean) =>
     cn(
-      "flex min-w-0 flex-1 flex-col items-center gap-1 rounded-xl px-1 py-1.5 text-[11px] leading-none transition-colors",
-      active ? "bg-white/10 font-semibold text-[#ffcf69]" : "text-sidebar-foreground/80",
+      "focus-visible:ring-sidebar-ring flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-xl px-1 text-[11px] leading-none focus-visible:ring-2 focus-visible:outline-none",
+      active ? "bg-white/10 text-mustard font-semibold" : "text-sidebar-foreground/80",
     );
   return (
     <nav
       aria-label="Navegação principal"
-      className="app-sidebar fixed inset-x-0 bottom-0 z-40 flex border-t border-white/15 px-2 pt-1.5 pb-[max(0.35rem,env(safe-area-inset-bottom))] shadow-[0_-8px_28px_#2c183820] md:hidden"
+      className="app-sidebar fixed inset-x-0 bottom-0 z-40 flex h-[calc(3.5rem+env(safe-area-inset-bottom))] border-t border-white/15 px-1 pb-[env(safe-area-inset-bottom)] shadow-[0_-8px_28px_#2c183820] md:hidden"
     >
-      {NAV.filter((item) => MOBILE_MAIN.includes(item.href)).map((item) => {
-        const active = isActive(pathname, item.href);
+      {SECTIONS.filter((s) => MOBILE_MAIN.includes(s.key)).map((section) => {
+        const active = activeSection === section.key;
+        const Icon = SECTION_ICON[section.key];
         return (
-          <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined} className={itemClass(active)}>
-            <item.icon className="size-5" aria-hidden="true" />
-            <span className="truncate">{item.label}</span>
+          <Link
+            key={section.key}
+            href={section.href}
+            aria-current={active ? "page" : undefined}
+            data-section={section.key}
+            className={cn(itemClass(active), "relative")}
+          >
+            {section.key === "reputacao" && businessId && <AlertCount businessId={businessId} compact />}
+            <Icon className={cn("size-5", active && "text-[color:var(--area-bright)]")} aria-hidden="true" />
+            <span className="truncate">{section.short ?? section.label}</span>
           </Link>
         );
       })}
-      <DropdownMenu>
-        <DropdownMenuTrigger className={itemClass(moreActive)} aria-label="Mais telas: Plano, Mercado e Negócio">
+      <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
+        <SheetTrigger className={itemClass(moreActive)} aria-label="Mais telas">
           <MoreHorizontal className="size-5" aria-hidden="true" />
           <span className="truncate">Mais</span>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="top" align="end" className="min-w-48">
-          {MOBILE_MORE.map((item) => {
-            const active = isActive(pathname, item.href);
-            return (
-              <DropdownMenuItem key={item.href} asChild>
-                <Link href={item.href} aria-current={active ? "page" : undefined} className={cn("py-2.5", active && "font-semibold")}>
-                  <item.icon aria-hidden="true" /> {item.label}
-                </Link>
-              </DropdownMenuItem>
-            );
-          })}
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </SheetTrigger>
+        <SheetContent
+          side="bottom"
+          showCloseButton={false}
+          aria-describedby={undefined}
+          className="app-sidebar text-sidebar-foreground max-h-[85dvh] gap-0 overflow-y-auto rounded-t-3xl border-white/15 px-3 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+        >
+          <div className="mb-2 flex items-center justify-between px-2">
+            <SheetTitle className="font-display text-lg text-white">Mais telas</SheetTitle>
+            <SheetClose className="text-sidebar-foreground/80 grid size-11 place-items-center rounded-lg hover:text-white">
+              <X className="size-5" aria-hidden="true" />
+              <span className="sr-only">Fechar</span>
+            </SheetClose>
+          </div>
+          <ul className="flex flex-col gap-1">
+            {MOBILE_MORE.map((section) => {
+              const active = activeSection === section.key;
+              const Icon = SECTION_ICON[section.key];
+              return (
+                <li key={section.key}>
+                  <Link
+                    href={section.href}
+                    aria-current={active ? "page" : undefined}
+                    data-section={section.key}
+                    onClick={() => setMoreOpen(false)}
+                    className={cn(
+                      "flex min-h-12 items-center gap-3 rounded-lg px-3 py-2",
+                      active ? "bg-sidebar-accent text-mustard" : "hover:bg-sidebar-accent/60 hover:text-white",
+                    )}
+                  >
+                    <Icon className="size-5 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0">
+                      <span className={cn("block text-sm", active && "font-semibold")}>{section.label}</span>
+                      {section.tabs.length > 1 && (
+                        <span className="text-sidebar-foreground/60 block text-xs">{section.tabs.map((t) => t.label).join(" · ")}</span>
+                      )}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </SheetContent>
+      </Sheet>
     </nav>
+  );
+}
+
+/** Selo único de demonstração (junto ao nome do negócio): substitui os avisos repetidos em cada página. */
+function DemoSeal({ long }: { long?: boolean }) {
+  return (
+    <span
+      className="border-mustard/50 text-mustard shrink-0 rounded-full border px-1.5 py-px text-[10px] font-semibold tracking-wide uppercase"
+      title="Restaurante fictício com dados de exemplo"
+    >
+      {long ? "Demo · dados de exemplo" : "Demo"}
+    </span>
   );
 }
 
@@ -228,23 +356,23 @@ function RunCycleButton({ businessId }: { businessId: Doc<"businesses">["_id"] }
   const busy = waitingStart || mayaRunning;
   return (
     <Button
-      className="bg-ember h-11 rounded-xl px-5 font-semibold text-white shadow-[0_9px_20px_-12px_#df3c5e] transition-transform hover:-translate-y-0.5 hover:bg-[#d93b48]"
+      className="bg-ember h-11 rounded-xl px-5 font-semibold text-white shadow-[0_9px_20px_-12px_#df3c5e] hover:bg-ember/90"
       disabled={busy}
       aria-busy={busy}
-      title="Leva uns 2 minutos: lê suas avaliações, concorrentes e tendências e prepara respostas, o plano da semana e um post."
+      title="Leva menos de 1 minuto: lê suas avaliações, concorrentes e tendências e prepara respostas, o plano da semana e um post."
       onClick={async () => {
         const at = Date.now();
         setRequestedAt(at);
         try {
           await start({ businessId });
           toast.success(
-            "Atualizando: leva uns 2 minutos. Lemos suas avaliações, concorrentes e tendências e preparamos respostas, plano e posts.",
+            "Atualizando: leva menos de 1 minuto. Lemos suas avaliações, concorrentes e tendências e preparamos respostas, plano e posts.",
           );
           // Se o ciclo não registrar nada em 15 s, libera o botão mesmo assim.
           setTimeout(() => setRequestedAt((current) => (current === at ? null : current)), 15000);
         } catch (error) {
           setRequestedAt(null);
-          toast.error((error as { data?: string }).data ?? "Não deu para atualizar agora. Tente de novo em alguns minutos.");
+          toast.error(errorMessage(error, "Não deu para atualizar agora. Tente de novo em alguns minutos."));
         }
       }}
     >
@@ -253,28 +381,110 @@ function RunCycleButton({ businessId }: { businessId: Doc<"businesses">["_id"] }
   );
 }
 
-function EmptyDemo() {
-  const reset = useMutation(api.seed.resetDemo);
+/** Sem negócio: convidado entra na demo sozinho; conta real vai para o cadastro do negócio. */
+function NoBusiness() {
+  const me = useQuery(api.tenancy.me, {});
+  const joinDemo = useMutation(api.tenancy.joinDemo);
+  const { signOut } = useAuthActions();
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (!me || started.current) return;
+    started.current = true;
+    if (me.isDemo) {
+      joinDemo({}).catch((e) => setError(errorMessage(e, "Não deu para abrir a demo agora. Recarregue a página.")));
+    } else {
+      router.replace("/novo-negocio");
+    }
+  }, [me, joinDemo, router]);
+
+  if (error) {
+    return (
+      <div className="bg-card max-w-xl rounded-2xl border p-8">
+        <h2 className="font-display mb-2 text-2xl">Não deu para abrir</h2>
+        <p className="text-muted-foreground mb-5 text-sm">{error}</p>
+        <Button variant="outline" onClick={() => void signOut()}>
+          Sair
+        </Button>
+      </div>
+    );
+  }
+  if (me && !me.isDemo) {
+    return (
+      <div className="bg-card max-w-xl rounded-2xl border p-8">
+        <h2 className="font-display mb-2 text-2xl">Cadastre o seu negócio</h2>
+        <p className="text-muted-foreground mb-5 text-sm">Sua conta ainda não tem nenhum negócio.</p>
+        <Button asChild>
+          <Link href="/novo-negocio">Cadastrar negócio</Link>
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div className="text-muted-foreground flex items-center gap-2 text-sm">
+      <Loader2 className="size-4 animate-spin" /> Abrindo a demo…
+    </div>
+  );
+}
+
+/** Troca de negócio: só aparece com mais de um. */
+function BusinessSwitcher({ current }: { current: Doc<"businesses"> }) {
+  const list = useMyBusinesses();
+  if (!list || list.length < 2) return <div className="text-sm font-semibold text-white">{current.name}</div>;
+  return (
+    <label className="mb-1 block">
+      <span className="sr-only">Negócio ativo</span>
+      <select
+        className="bg-sidebar-accent w-full rounded-lg border border-white/15 px-2 py-2 text-sm font-medium text-white"
+        value={current._id}
+        onChange={(e) => selectBusiness(e.target.value as Id<"businesses">)}
+      >
+        {list.map((m) => (
+          <option key={m.business._id} value={m.business._id}>
+            {m.business.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function AccountActions({ isDemo }: { isDemo: boolean }) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/15 pt-3">
+      {!isDemo && (
+        <Link href="/novo-negocio" className="text-sidebar-foreground/75 inline-flex items-center gap-1 hover:text-white">
+          <Plus className="size-3.5" aria-hidden="true" /> Novo negócio
+        </Link>
+      )}
+      <SignOutButton label={isDemo ? "Sair da demonstração" : "Sair da conta"} />
+    </div>
+  );
+}
+
+function SignOutButton({ compact, label = "Sair" }: { compact?: boolean; label?: string }) {
+  const { signOut } = useAuthActions();
   const [busy, setBusy] = useState(false);
   return (
-    <div className="surface-card bg-card max-w-xl rounded-3xl border p-6 sm:p-9">
-      <span className="bg-ember-soft text-ember mb-5 inline-flex size-12 items-center justify-center rounded-2xl"><Store className="size-6" /></span>
-      <h2 className="font-display mb-2 text-3xl font-semibold">Tudo pronto para começar?</h2>
-      <p className="text-muted-foreground mb-6 text-sm leading-relaxed">
-        Crie o cenário de demonstração: o restaurante fictício <b>Bora Comer</b> (Curitiba), com avaliações sintéticas e três concorrentes
-        fictícios.
-      </p>
-      <Button
-        className="bg-ember hover:bg-ember/90 rounded-xl px-5 text-white"
-        disabled={busy}
-        onClick={async () => {
-          setBusy(true);
-          await reset({});
-          setBusy(false);
-        }}
-      >
-        {busy && <Loader2 className="animate-spin" />} Criar demo Bora Comer
-      </Button>
-    </div>
+    <button
+      type="button"
+      disabled={busy}
+      aria-label={label}
+      className={cn(
+        "inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:border-[#ffd287]/50 hover:bg-white/15 disabled:opacity-60",
+        compact && "ml-1 size-9 shrink-0 justify-center rounded-lg px-0 md:hidden",
+      )}
+      onClick={async () => {
+        setBusy(true);
+        selectBusiness(null);
+        await signOut().catch(() => undefined);
+        setBusy(false);
+      }}
+    >
+      <LogOut className="size-3.5" aria-hidden="true" />
+      {!compact && label}
+    </button>
   );
 }

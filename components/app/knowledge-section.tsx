@@ -9,22 +9,23 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/convex/_generated/api";
 import type { Doc, Id } from "@/convex/_generated/dataModel";
+import { errorMessage } from "@/lib/errors";
 
 const KINDS: Array<{ key: Doc<"knowledge">["kind"]; label: string; hint: string; placeholder: string }> = [
   {
     key: "oferta",
     label: "Ofertas vigentes",
     hint: "Só estas podem aparecer em posts e respostas",
-    placeholder: "Ex.: Terça do smash: combo por R$ 39 no WhatsApp",
+    placeholder: "Ex.: Terça do combo: 2 itens por R$ 39 só pelo WhatsApp",
   },
-  { key: "fato", label: "Fatos da casa", hint: "Horários, ingredientes, serviços", placeholder: "Ex.: Pão brioche feito na casa todo dia" },
+  { key: "fato", label: "Fatos da casa", hint: "Horários, produtos, serviços, ingredientes", placeholder: "Ex.: Atendemos com hora marcada de terça a sábado" },
   {
     key: "nao_fazer",
     label: "Nunca dizer / fazer",
     hint: "Limites que os agentes respeitam",
     placeholder: "Ex.: Não prometer tempo de entrega",
   },
-  { key: "historia", label: "História", hint: "O que dá personalidade à marca", placeholder: "Ex.: Começou como food truck em 2022" },
+  { key: "historia", label: "História", hint: "O que dá personalidade à marca", placeholder: "Ex.: Começou em 2022 numa garagem do bairro" },
 ];
 
 /** Base de conhecimento humana: alimenta Lia, Nina, Maya e a trava anti-promessa. */
@@ -54,9 +55,9 @@ export function KnowledgeSection({ businessId }: { businessId: Id<"businesses"> 
                     <span className="flex-1">{i.text}</span>
                     <button
                       aria-label={`Remover: ${i.text}`}
-                      className="text-muted-foreground hover:text-destructive p-0.5"
+                      className="text-muted-foreground hover:text-destructive touch-hit rounded-md p-1"
                       onClick={() =>
-                        remove({ id: i._id }).catch((e) => toast.error((e as { data?: string }).data ?? "Não foi possível remover"))
+                        remove({ id: i._id }).catch((e) => toast.error(errorMessage(e, "Não foi possível remover")))
                       }
                     >
                       <Trash2 className="size-3.5" />
@@ -75,7 +76,7 @@ export function KnowledgeSection({ businessId }: { businessId: Id<"businesses"> 
                     await add({ businessId, kind: k.key, text });
                     setDrafts((d) => ({ ...d, [k.key]: "" }));
                   } catch (error) {
-                    toast.error((error as { data?: string }).data ?? (error as Error).message);
+                    toast.error(errorMessage(error));
                   }
                 }}
               >

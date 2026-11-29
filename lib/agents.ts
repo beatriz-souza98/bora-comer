@@ -21,14 +21,15 @@ export const AGENTS: Record<AgentKey, { name: string; role: string; initials: st
     role: "Mercado",
     initials: "TH",
     color: "#1d4e89",
-    description: "Pesquisa concorrentes em fontes públicas (Firecrawl).",
+    description: "Pesquisa concorrentes em páginas públicas.",
   },
   davi: { name: "Davi", role: "Diagnóstico", initials: "DA", color: "#6b3fa0", description: "Cruza métricas e aponta gaps com evidência." },
   radar: {
     name: "Radar",
     role: "Tendências",
     initials: "RA",
-    color: "#b7791f",
+    // Escuro o bastante para texto branco (5,9:1, WCAG AA); o mostarda antigo dava 3,6:1.
+    color: "#8a5a12",
     description: "Varre buscas em alta, datas, clima e eventos.",
   },
   vera: {
@@ -36,7 +37,7 @@ export const AGENTS: Record<AgentKey, { name: string; role: string; initials: st
     role: "Visibilidade",
     initials: "VE",
     color: "#0f766e",
-    description: "Pergunta às IAs onde comer e mede se o negócio aparece.",
+    description: "Pergunta às IAs quem elas indicam no bairro e mede se o negócio aparece.",
   },
   nina: { name: "Nina", role: "Estúdio", initials: "NI", color: "#9f1239", description: "Roteiriza e edita com a mídia real do negócio." },
 };
@@ -58,7 +59,7 @@ export const THEME_LABEL: Record<string, string> = {
   porcao: "Porção",
   ambiente: "Ambiente",
   tempo_espera: "Espera",
-  cardapio: "Cardápio",
+  cardapio: "Cardápio/variedade",
   embalagem: "Embalagem",
   cobranca: "Cobrança",
   horario: "Horário",
@@ -102,19 +103,5 @@ export function formatDecimal(n: number, digits = 1): string {
   return n.toLocaleString("pt-BR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-type TriageSignal = { source: string; kind: string; rating?: number; sentiment?: string; themes?: string[]; text: string };
-
-/** Urgência na triagem da Escuta (menor = mais urgente). Elogios ficam por último. */
-export function signalUrgency(s: TriageSignal): number {
-  if ((typeof s.rating === "number" && s.rating <= 2) || s.source === "reclameaqui") return 0;
-  if (s.themes?.includes("cobranca")) return 1;
-  if (s.kind === "comment" && s.text.includes("?")) return 2;
-  if (s.sentiment === "negativo") return 3;
-  if (s.sentiment === "positivo") return 5;
-  return 4;
-}
-
-/** Elogio = sentimento positivo e nada urgente (ex.: nota 5 com pergunta continua "precisa de você"). */
-export function isPraise(s: TriageSignal): boolean {
-  return signalUrgency(s) === 5;
-}
+// Triagem: a mesma regra do servidor (lote de elogios), definida em convex/lib/triage.
+export { isPraise, signalUrgency } from "../convex/lib/triage";
