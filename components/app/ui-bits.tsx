@@ -15,11 +15,11 @@ export function Section({
   className?: string;
 }) {
   return (
-    <section className={cn("bg-card rounded-2xl border p-5", className)}>
-      <div className="mb-4 flex items-start justify-between gap-3">
+    <section className={cn("surface-card bg-card rounded-3xl border p-5 sm:p-6", className)}>
+      <div className="mb-5 flex items-start justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg leading-tight">{title}</h2>
-          {hint && <p className="text-muted-foreground mt-0.5 text-xs">{hint}</p>}
+          <h2 className="font-display text-xl leading-tight font-semibold tracking-tight">{title}</h2>
+          {hint && <p className="text-muted-foreground mt-1 text-sm leading-relaxed">{hint}</p>}
         </div>
         {action}
       </div>
@@ -33,18 +33,20 @@ export function Stat({
   value,
   hint,
   tone,
+  accent,
 }: {
   label: string;
   value: ReactNode;
   hint?: ReactNode;
   tone?: "good" | "bad" | "neutral";
+  accent?: "coral" | "sun" | "mint" | "purple" | "rose";
 }) {
   return (
-    <div className="bg-card rounded-2xl border p-4">
-      <p className="text-muted-foreground text-xs">{label}</p>
-      <p className="font-display mt-1 text-3xl tracking-tight">{value}</p>
+    <div className="stat-card rounded-2xl p-4 pt-5 sm:p-5 sm:pt-6" data-accent={accent ?? "coral"}>
+      <p className="text-muted-foreground text-[13px] font-medium leading-snug">{label}</p>
+      <p className="font-display mt-2 text-3xl font-semibold tracking-tight sm:text-[34px]">{value}</p>
       {hint && (
-        <p className={cn("mt-1 text-xs", tone === "good" ? "text-basil" : tone === "bad" ? "text-destructive" : "text-muted-foreground")}>
+        <p className={cn("mt-2 text-[12px] leading-relaxed", tone === "good" ? "text-basil" : tone === "bad" ? "text-destructive" : "text-muted-foreground")}>
           {hint}
         </p>
       )}
@@ -73,7 +75,7 @@ const KIND_LABEL: Record<string, string> = {
 
 export function KindBadge({ kind }: { kind: string }) {
   return (
-    <span className={cn("inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium", KIND_STYLE[kind])}>
+    <span className={cn("inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold", KIND_STYLE[kind])}>
       {KIND_LABEL[kind] ?? kind}
     </span>
   );

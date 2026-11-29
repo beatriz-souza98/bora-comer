@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery } from "convex/react";
-import { ArrowRight, CalendarCheck, Clapperboard, Clock, MessageSquareWarning } from "lucide-react";
+import { ArrowRight, CalendarCheck, Clapperboard, Clock, MessageCircleMore, MessageSquareWarning, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { ActivityFeed } from "@/components/app/agent-office";
 import { OfficeSection } from "@/components/app/office-section";
@@ -35,10 +35,11 @@ function Dashboard({ business }: { business: Doc<"businesses"> }) {
 
   return (
     <div className="space-y-6">
+      <DashboardHero businessName={business.name} />
       <TodayCards business={business} />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <Stat label="Score de reputação" value={stats ? `${stats.score}` : "—"} hint="0–100: nota, sentimento e respostas" />
+        <Stat label="Score de reputação" value={stats ? `${stats.score}` : "—"} hint="0–100: nota, sentimento e respostas" accent="coral" />
         <Stat
           label={mainRating ? `Sua nota no ${SOURCE_LABEL[mainRating.source] ?? mainRating.source}` : "Sua nota"}
           value={mainRating ? formatDecimal(mainRating.averageRating!) : "—"}
@@ -54,18 +55,21 @@ function Dashboard({ business }: { business: Doc<"businesses"> }) {
             </>
           }
           tone="neutral"
+          accent="sun"
         />
         <Stat
           label="Clientes satisfeitos"
           value={analyzed ? `${Math.round((stats!.sentiment.positivo / analyzed) * 100)}%` : "—"}
           hint={stats ? `${stats.sentiment.negativo} reclamações` : undefined}
           tone="neutral"
+          accent="mint"
         />
         <Stat
           label="Avaliações respondidas"
           value={stats ? `${Math.round(stats.responseRate * 100)}%` : "—"}
           hint={<span className="text-[11px]">restaurantes respondem em média 24% (estudo 2025)</span>}
           tone="neutral"
+          accent="purple"
         />
         <Stat
           label="Avaliações e comentários"
@@ -78,6 +82,7 @@ function Dashboard({ business }: { business: Doc<"businesses"> }) {
               </>
             )
           }
+          accent="rose"
         />
       </div>
 
@@ -158,6 +163,49 @@ function Dashboard({ business }: { business: Doc<"businesses"> }) {
   );
 }
 
+function DashboardHero({ businessName }: { businessName: string }) {
+  return (
+    <section className="dashboard-hero rounded-[28px] text-white" aria-labelledby="boas-vindas-titulo">
+      <div className="relative z-10 grid items-center gap-8 p-6 sm:p-8 lg:grid-cols-[minmax(0,1fr)_290px] lg:gap-4 lg:px-10 lg:py-9">
+        <div className="max-w-2xl">
+          <span className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-3 py-1.5 text-[11px] font-bold tracking-[0.1em] uppercase backdrop-blur-sm">
+            <Sparkles className="size-3.5" aria-hidden="true" /> A voz do cliente vira estratégia
+          </span>
+          <h2 id="boas-vindas-titulo" className="font-display text-[31px] leading-[1.12] font-semibold tracking-tight sm:text-[38px] xl:text-[43px]">
+            Seu negócio dá o que falar.<br />
+            <span className="text-[#ffdf93]">Faça cada conversa valer.</span>
+          </h2>
+          <p className="mt-4 max-w-xl text-sm leading-relaxed text-white/90 sm:text-[15px]">
+            Acompanhe o que estão dizendo sobre {businessName}, descubra oportunidades e transforme cada insight em uma boa ideia.
+          </p>
+          <div className="mt-6 flex flex-wrap gap-2.5">
+            <Link href="/escuta" className="inline-flex min-h-11 items-center justify-center rounded-xl bg-white px-5 py-2.5 text-sm font-bold text-[#9b254a] shadow-[0_9px_21px_-12px_#661832] transition-colors hover:bg-[#fff1df] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
+              Explorar avaliações
+            </Link>
+            <Link href="/estudio" className="inline-flex min-h-11 items-center justify-center rounded-xl border border-white/50 bg-white/10 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
+              Ir para o Estúdio
+            </Link>
+          </div>
+        </div>
+        <div className="relative hidden min-h-[250px] lg:block" aria-hidden="true">
+          <div className="absolute top-1 right-0 flex w-[225px] rotate-6 items-center gap-3 rounded-2xl border border-white/60 bg-white p-4 text-[#51304e] shadow-[0_20px_40px_-20px_#802144]">
+            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#ffe7e1] text-[#e74852]"><MessageCircleMore className="size-6" /></span>
+            <span className="text-sm leading-tight font-bold">Ouvir quem importa</span>
+          </div>
+          <div className="absolute top-[93px] right-14 flex w-[220px] -rotate-6 items-center gap-3 rounded-2xl border border-white/60 bg-[#fff5cf] p-4 text-[#593442] shadow-[0_20px_40px_-20px_#802144]">
+            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#ffd375] text-[#593442]"><Sparkles className="size-6" /></span>
+            <span className="text-sm leading-tight font-bold">Encontrar boas ideias</span>
+          </div>
+          <div className="absolute right-1 bottom-1 flex w-[230px] rotate-3 items-center gap-3 rounded-2xl border border-white/60 bg-[#e3fbef] p-4 text-[#235e55] shadow-[0_20px_40px_-20px_#802144]">
+            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#adedd3] text-[#087f6c]"><Clapperboard className="size-6" /></span>
+            <span className="text-sm leading-tight font-bold">Criar o próximo sucesso</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function TodayCards({ business }: { business: Doc<"businesses"> }) {
   const actions = useQuery(api.actions.list, { businessId: business._id });
   const signals = useQuery(api.signals.list, { businessId: business._id });
@@ -169,9 +217,10 @@ function TodayCards({ business }: { business: Doc<"businesses"> }) {
 
   return (
     <section aria-labelledby="hoje-titulo">
-      <h2 id="hoje-titulo" className="font-display mb-3 text-2xl tracking-tight">
-        Hoje: 3 coisas
-      </h2>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 id="hoje-titulo" className="font-display text-2xl font-semibold tracking-tight">Suas prioridades de hoje</h2>
+        <span className="rounded-full bg-[#fff0d0] px-3 py-1 text-xs font-semibold text-[#8e5716]">3 próximos passos</span>
+      </div>
       <ol className="grid gap-3 md:grid-cols-3">
         <TodayCard
           n={1}
@@ -239,21 +288,21 @@ function TodayCard({
     <li className="min-w-0">
       <Link
         href={href}
+        data-variant={tone === "alert" ? "alert" : n === 2 ? "mint" : n === 3 ? "sun" : "coral"}
         className={cn(
-          "bg-card group focus-visible:ring-ember/50 flex h-full min-h-28 gap-3 rounded-2xl border p-4 transition-shadow outline-none hover:shadow-md focus-visible:ring-2",
-          tone === "alert" && "border-red-200 bg-red-50/60",
+          "today-card group focus-visible:ring-ember/50 flex h-full min-h-32 gap-3 rounded-2xl p-4 transition-all duration-200 outline-none focus-visible:ring-2 sm:p-5",
         )}
       >
         <span
           className={cn(
-            "grid size-10 shrink-0 place-items-center rounded-full",
-            tone === "alert" ? "bg-red-100 text-red-800" : "bg-ember-soft text-ember",
+            "grid size-11 shrink-0 place-items-center rounded-2xl",
+            tone === "alert" ? "bg-red-100 text-red-800" : n === 2 ? "bg-emerald-100 text-emerald-800" : n === 3 ? "bg-amber-100 text-amber-800" : "bg-ember-soft text-ember",
           )}
         >
           <Icon className="size-5" />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="text-muted-foreground block text-xs">
+          <span className="text-muted-foreground block text-xs font-medium">
             <span className="sr-only">Item {n}: </span>
             {eyebrow}
           </span>
@@ -264,10 +313,8 @@ function TodayCard({
             </>
           ) : (
             <>
-              <span className="mt-0.5 block text-lg leading-snug font-semibold">{title}</span>
-              <span className="text-muted-foreground mt-1 flex items-center gap-1 text-sm">
-                {detail} <ArrowRight className="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5" />
-              </span>
+              <span className="mt-1 block text-[17px] leading-snug font-semibold tracking-tight">{title}</span>
+              <span className="text-muted-foreground mt-1.5 block text-[13px] leading-relaxed">{detail}</span>
             </>
           )}
         </span>
